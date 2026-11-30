@@ -4,7 +4,7 @@ import (
 	"encoding/hex"
 	"strings"
 
-	"github.com/SafwanGanz/Sonicos/internal/command"
+	"github.com/SafwanGanz/Sonicos/internal/commands"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types/events"
@@ -47,6 +47,7 @@ func DecodeMessage(client *whatsmeow.Client, evt *events.Message) (command.Messa
 		FromMe:             evt.Info.IsFromMe,
 		Text:               text,
 		Group:              evt.Info.IsGroup,
+		Timestamp:          evt.Info.Timestamp,
 		MentionedJIDs:      mentioned,
 		QuotedSender:       quotedSender,
 		QuotedMessageID:    quotedID,

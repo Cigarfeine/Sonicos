@@ -9,25 +9,23 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/SafwanGanz/Sonicos/internal/command"
+	"github.com/SafwanGanz/Sonicos/internal/commands"
+	"github.com/SafwanGanz/Sonicos/internal/dispatcher"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types/events"
 )
 
-func (b *Bot) runWorker(ctx context.Context) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case evt := <-b.queue:
-			if evt == nil || evt.Message == nil {
-				continue
-			}
-			if err := b.processMessage(ctx, evt); err != nil {
-				b.logger.Error("command processing failed", "chat", evt.Info.Chat.String(), "message_id", evt.Info.ID, "error", err)
-			}
-		}
+// processJob wraps processMessage with durable queue accounting when a message
+// queue is configured. The claim is atomic, so a message delivered both via the
+// in-memory channel and via the recovery sweeper is processed exactly once.
+func (b *Bot) processJob(ctx context.Context, evt *events.Message) error {
+	if evt == nil || evt.Message == nil {
+		return nil
 	}
+	if b.jobProc == nil {
+		return b.processMessage(ctx, evt)
+	}
+	return b.jobProc.Process(ctx, evt)
 }
 
 func (b *Bot) rememberSoundSticker(ctx context.Context, chatJID, messageID string, msg *waE2E.Message) {
@@ -122,7 +120,6 @@ func (b *Bot) processMessage(ctx context.Context, evt *events.Message) error {
 		return nil
 	}
 	message.ModerationStore = b.moderation
-	message.AIModeStore = b.aiModeStore
 	if b.groups != nil {
 		message.GroupService = b.groups
 	}
@@ -154,52 +151,39 @@ func (b *Bot) processMessage(ctx context.Context, evt *events.Message) error {
 			return err
 		}
 
-		sendWithFallback := func(msg *waE2E.Message) error {
-			sendStart := time.Now()
-			resp, err := b.client.SendMessage(ctx, evt.Info.Chat, msg)
-			sendElapsed := time.Since(sendStart)
-			totalElapsed := time.Since(start)
-			if err != nil {
-
-				fallbackMsg := StripQuotedContext(msg)
-				if b.logger != nil {
-					b.logger.Warn("send failed, retrying without quote", "chat", evt.Info.Chat.String(), "error", err)
-				}
-				fallbackCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				defer cancel()
-				resp, err = b.client.SendMessage(fallbackCtx, evt.Info.Chat, fallbackMsg)
-				sendElapsed = time.Since(sendStart)
-				totalElapsed = time.Since(start)
-				msg = fallbackMsg
-				if err != nil {
-					return fmt.Errorf("send quoted reply: %w", err)
-				}
+		sendStart := time.Now()
+		resp, sent, state, err := b.sender.Send(ctx, evt.Info.Chat, outgoing)
+		sendElapsed := time.Since(sendStart)
+		totalElapsed := time.Since(start)
+		if err != nil {
+			if state == dispatcher.StateUnknown {
+				return fmt.Errorf("send reply (unknown outcome, not retried): %w", err)
 			}
-			if b.logger != nil {
-				attrs := []any{
-					"chat", evt.Info.Chat.String(),
-					"message_id", string(evt.Info.ID),
-					"total_ms", totalElapsed.Milliseconds(),
-					"send_ms", sendElapsed.Milliseconds(),
-					"wa_queue_ms", resp.DebugTimings.Queue.Milliseconds(),
-					"wa_get_devices_ms", resp.DebugTimings.GetDevices.Milliseconds(),
-					"wa_group_encrypt_ms", resp.DebugTimings.GroupEncrypt.Milliseconds(),
-					"wa_peer_encrypt_ms", resp.DebugTimings.PeerEncrypt.Milliseconds(),
-					"wa_send_ms", resp.DebugTimings.Send.Milliseconds(),
-					"wa_resp_ms", resp.DebugTimings.Resp.Milliseconds(),
-					"wa_retry_ms", resp.DebugTimings.Retry.Milliseconds(),
-				}
-				if totalElapsed >= 500*time.Millisecond {
-					b.logger.Info("slow WhatsApp reply timing", attrs...)
-				} else {
-					b.logger.Debug("WhatsApp reply timing", attrs...)
-				}
-			}
-			b.rememberSoundSticker(ctx, evt.Info.Chat.String(), string(resp.ID), msg)
-			return nil
+			return fmt.Errorf("send reply: %w", err)
 		}
-
-		return sendWithFallback(outgoing)
+		if b.logger != nil {
+			attrs := []any{
+				"chat", evt.Info.Chat.String(),
+				"message_id", string(evt.Info.ID),
+				"state", string(state),
+				"total_ms", totalElapsed.Milliseconds(),
+				"send_ms", sendElapsed.Milliseconds(),
+				"wa_queue_ms", resp.DebugTimings.Queue.Milliseconds(),
+				"wa_get_devices_ms", resp.DebugTimings.GetDevices.Milliseconds(),
+				"wa_group_encrypt_ms", resp.DebugTimings.GroupEncrypt.Milliseconds(),
+				"wa_peer_encrypt_ms", resp.DebugTimings.PeerEncrypt.Milliseconds(),
+				"wa_send_ms", resp.DebugTimings.Send.Milliseconds(),
+				"wa_resp_ms", resp.DebugTimings.Resp.Milliseconds(),
+				"wa_retry_ms", resp.DebugTimings.Retry.Milliseconds(),
+			}
+			if totalElapsed >= 500*time.Millisecond {
+				b.logger.Info("slow WhatsApp reply timing", attrs...)
+			} else {
+				b.logger.Debug("WhatsApp reply timing", attrs...)
+			}
+		}
+		b.rememberSoundSticker(ctx, evt.Info.Chat.String(), string(resp.ID), sent)
+		return nil
 	}
 	return b.processor.Handle(ctx, message, reply)
 }

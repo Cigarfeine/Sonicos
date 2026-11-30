@@ -7,14 +7,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/SafwanGanz/Sonicos/internal/command"
+	"github.com/SafwanGanz/Sonicos/internal/commands"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"google.golang.org/protobuf/proto"
 )
 
 const (
 	stickerAudioCacheLimit = 2000
-	stickerAudioRedisTTL   = 86400
+	stickerAudioCacheTTL   = 86400
 )
 
 type stickerAudioCache struct {
@@ -73,7 +73,7 @@ func (c *stickerAudioCache) Remember(ctx context.Context, store command.Moderati
 					Kind:     command.MediaAudio,
 					MIMEType: "application/x-protobuf",
 					Data:     cp,
-				}, stickerAudioRedisTTL)
+				}, stickerAudioCacheTTL)
 			}
 		}()
 	}

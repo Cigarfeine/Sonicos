@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SafwanGanz/Sonicos/internal/downloader"
+	"github.com/SafwanGanz/Sonicos/internal/functions/downloader"
 )
 
 const maxFileSize = 25 << 20

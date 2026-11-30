@@ -10,14 +10,15 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/SafwanGanz/Sonicos/internal/ai"
-	"github.com/SafwanGanz/Sonicos/internal/application"
-	"github.com/SafwanGanz/Sonicos/internal/command"
-	"github.com/SafwanGanz/Sonicos/internal/speech"
-	"github.com/SafwanGanz/Sonicos/internal/transcript"
-	"github.com/SafwanGanz/Sonicos/internal/welcome"
+	"github.com/SafwanGanz/Sonicos/internal/commands"
+	"github.com/SafwanGanz/Sonicos/internal/dispatcher"
+	"github.com/SafwanGanz/Sonicos/internal/functions/welcome"
+	"github.com/SafwanGanz/Sonicos/internal/queue"
+	"github.com/SafwanGanz/Sonicos/internal/workers"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
+	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 )
@@ -26,13 +27,16 @@ const incomingSkewTolerance = 2 * time.Second
 
 type Bot struct {
 	client     *whatsmeow.Client
-	processor  *application.Processor
+	processor  *command.Processor
+	sender     *dispatcher.Sender
 	moderation command.ModerationStore
 	groups     *groupService
 	audioCache *stickerAudioCache
 	fastStore  *fastDeviceContainer
 	workers    int
 	queue      chan *events.Message
+	jobs       *queue.Queue
+	jobProc    *queue.Processor
 	logger     *slog.Logger
 
 	autoApproveRequests bool
@@ -53,12 +57,13 @@ type Bot struct {
 	awaitingConnect          bool
 	now                      func() time.Time
 	warmingUp                atomic.Bool
+	started                  atomic.Bool
+	reloginPending           atomic.Bool
 
 	listenerMu sync.RWMutex
 	listener   EventListener
 
 	welcomeService *welcome.Service
-	aiModeStore    command.AIModeStore
 }
 
 func (b *Bot) SetModerationStore(store command.ModerationStore) {
@@ -68,15 +73,11 @@ func (b *Bot) SetModerationStore(store command.ModerationStore) {
 	}
 }
 
-func (b *Bot) SetAIMode(store command.AIModeStore, text ai.TextProvider, stt *transcript.Engine, tts speech.Synthesizer, registry *command.Registry, logger *slog.Logger) {
-	if b == nil || store == nil || registry == nil {
-		return
+func (b *Bot) SetMessageQueue(q *queue.Queue) {
+	b.jobs = q
+	if q != nil {
+		b.jobProc = queue.NewProcessor(q, b.processMessage, b.logger)
 	}
-	if logger == nil {
-		logger = slog.Default()
-	}
-	b.aiModeStore = store
-	b.processor.SetAIRouter(ai.NewRouter(store, text, stt, tts, registry, logger, 2*time.Minute))
 }
 
 func (b *Bot) EnableFastStore(ctx context.Context, db *sql.DB) {
@@ -246,7 +247,7 @@ func (b *Bot) warmGroupCache(ctx context.Context) {
 	}
 }
 
-func NewBot(store *sqlstore.Container, processor *application.Processor, workers, queueSize int, logger *slog.Logger, autoApproveRequests bool, blockedNumbers []string) (*Bot, error) {
+func NewBot(store *sqlstore.Container, processor *command.Processor, workers, queueSize int, logger *slog.Logger, autoApproveRequests bool, blockedNumbers []string) (*Bot, error) {
 	device, err := store.GetFirstDevice(context.Background())
 	if err != nil {
 		return nil, fmt.Errorf("load WhatsApp device: %w", err)
@@ -257,9 +258,17 @@ func NewBot(store *sqlstore.Container, processor *application.Processor, workers
 	client.InitialAutoReconnect = true
 
 	now := time.Now().UTC()
+	sendFn := func(ctx context.Context, chat types.JID, msg *waE2E.Message) (*whatsmeow.SendResponse, error) {
+		resp, err := client.SendMessage(ctx, chat, msg)
+		if err != nil {
+			return nil, err
+		}
+		return &resp, nil
+	}
 	bot := &Bot{
 		client:              client,
 		processor:           processor,
+		sender:              dispatcher.New(sendFn, StripQuotedContext, dispatcher.DefaultFallbackTimeout),
 		groups:              newGroupServiceCache(client),
 		audioCache:          newStickerAudioCache(),
 		workers:             workers,
@@ -277,6 +286,9 @@ func NewBot(store *sqlstore.Container, processor *application.Processor, workers
 }
 
 func (b *Bot) Run(ctx context.Context) error {
+	if !b.started.CompareAndSwap(false, true) {
+		return fmt.Errorf("bot already started")
+	}
 	b.pairMu.Lock()
 	b.runCtx = ctx
 	b.pairMu.Unlock()
@@ -284,25 +296,23 @@ func (b *Bot) Run(ctx context.Context) error {
 	workerCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	var workers sync.WaitGroup
+	pool := workers.New(b.workers)
 	defer func() {
 		cancel()
-		workers.Wait()
+		pool.Wait()
 	}()
-	for range b.workers {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			b.runWorker(workerCtx)
-		}()
-	}
+	pool.Start(workerCtx, (&workers.Worker[*events.Message]{
+		Queue:  b.queue,
+		Handle: b.processJob,
+		Logger: b.logger,
+	}).Run)
 
 	if b.autoApproveRequests && len(b.blockedNumbers) > 0 {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			b.runAutoApproveWorker(workerCtx)
-		}()
+		pool.Go(workerCtx, (&workers.Scheduler{Interval: 30 * time.Second, Task: b.autoApproveOnce}).Run)
+	}
+
+	if b.jobs != nil {
+		pool.Go(workerCtx, (&workers.Scheduler{Interval: queue.PollEvery, Task: b.sweepOnce}).Run)
 	}
 
 	b.client.AddEventHandler(b.handleEvent(workerCtx))
@@ -347,14 +357,7 @@ func (b *Bot) handleEvent(ctx context.Context) whatsmeow.EventHandler {
 			if b.logger != nil {
 				b.logger.Debug("received WhatsApp message", "chat", evt.Info.Chat.String(), "sender", evt.Info.Sender.String(), "message_id", evt.Info.ID)
 			}
-			select {
-			case b.queue <- evt:
-			case <-ctx.Done():
-			default:
-				if b.logger != nil {
-					b.logger.Warn("message queue full; dropping incoming message", "chat", evt.Info.Chat.String(), "message_id", evt.Info.ID)
-				}
-			}
+			b.deliverMessage(ctx, evt)
 		case *events.OfflineSyncPreview:
 			if evt == nil {
 				return
@@ -418,8 +421,9 @@ func (b *Bot) handleEvent(ctx context.Context) whatsmeow.EventHandler {
 			b.qrSnap = QRSnapshot{State: "disconnected"}
 			b.pairMu.Unlock()
 			b.emitEvent("status", map[string]any{"event": "logged_out", "reason": reason})
-			if ctx.Err() == nil {
+			if ctx.Err() == nil && b.reloginPending.CompareAndSwap(false, true) {
 				go func() {
+					defer b.reloginPending.Store(false)
 					if err := b.startPairingSession(b.baseCtx()); err != nil && b.logger != nil {
 						b.logger.Warn("failed to restart pairing session after logout", "error", err)
 					}
@@ -429,24 +433,78 @@ func (b *Bot) handleEvent(ctx context.Context) whatsmeow.EventHandler {
 	}
 }
 
-func (b *Bot) runAutoApproveWorker(ctx context.Context) {
-	if b.logger != nil {
-		b.logger.Info("auto-approve join requests worker started")
-	}
-	ticker := time.NewTicker(30 * time.Second)
-	defer ticker.Stop()
-
-	for {
+// deliverMessage persists an accepted inbound message to the durable queue and,
+// when possible, hands it straight to a worker via the in-memory channel. When
+// no durable queue is configured it falls back to a best-effort channel send.
+func (b *Bot) deliverMessage(ctx context.Context, evt *events.Message) {
+	if b.jobs == nil {
 		select {
+		case b.queue <- evt:
 		case <-ctx.Done():
+		default:
 			if b.logger != nil {
-				b.logger.Info("auto-approve join requests worker stopped")
+				b.logger.Warn("message queue full; dropping incoming message", "chat", evt.Info.Chat.String(), "message_id", evt.Info.ID)
 			}
-			return
-		case <-ticker.C:
-			b.processPendingJoinRequests(ctx)
+		}
+		return
+	}
+
+	inserted, err := b.jobs.Enqueue(ctx, evt)
+	if err != nil {
+		b.logger.Error("persist incoming message failed", "chat", evt.Info.Chat.String(), "message_id", evt.Info.ID, "error", err)
+		return
+	}
+	if !inserted {
+		return
+	}
+	select {
+	case b.queue <- evt:
+	case <-ctx.Done():
+	default:
+		// The durable row exists; the recovery sweeper will pick it up.
+		if b.logger != nil {
+			b.logger.Debug("message persisted; awaiting sweeper pickup", "chat", evt.Info.Chat.String(), "message_id", evt.Info.ID)
 		}
 	}
+}
+
+// sweepOnce recovers stuck jobs and claims+processes pending jobs that were
+// persisted but never enqueued (for example after a restart). Claiming uses
+// SKIP LOCKED on PostgreSQL; processing is bounded by the worker count.
+func (b *Bot) sweepOnce(ctx context.Context) {
+	if b.jobProc == nil {
+		return
+	}
+	limit := b.workers
+	if limit < 1 {
+		limit = 1
+	}
+	jobs, err := b.jobs.ClaimNext(ctx, limit)
+	if err != nil {
+		if b.logger != nil {
+			b.logger.Warn("claim pending message jobs failed", "error", err)
+		}
+		return
+	}
+	sem := make(chan struct{}, limit)
+	for _, job := range jobs {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+		go func(job queue.Job) {
+			defer func() { <-sem }()
+			if err := b.jobProc.ProcessClaimed(ctx, job); err != nil && b.logger != nil {
+				b.logger.Error("recovered job processing failed", "chat", job.ChatJID, "message_id", job.MessageID, "error", err)
+			}
+		}(job)
+	}
+}
+
+// autoApproveOnce processes pending group join requests once.
+func (b *Bot) autoApproveOnce(ctx context.Context) {
+	b.processPendingJoinRequests(ctx)
 }
 
 func (b *Bot) processPendingJoinRequests(ctx context.Context) {

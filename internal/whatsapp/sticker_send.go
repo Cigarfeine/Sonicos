@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SafwanGanz/Sonicos/internal/command"
-	stickerpkg "github.com/SafwanGanz/Sonicos/internal/sticker"
+	"github.com/SafwanGanz/Sonicos/internal/commands"
+	stickerpkg "github.com/SafwanGanz/Sonicos/internal/functions/sticker"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"

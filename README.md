@@ -1,6 +1,6 @@
 # Sonicos WhatsApp Bot
 
-A Go WhatsApp bot built with whatsmeow. It stores WhatsApp session credentials in SQLite (or PostgreSQL), uses Redis to suppress duplicate command processing, and loads commands as separate Go plugins.
+A Go WhatsApp bot built with whatsmeow. It stores WhatsApp session credentials in SQLite (or PostgreSQL), persists every inbound message to a durable database-backed queue before processing (with idempotency, bounded retries, and crash recovery), and loads commands as separate Go plugins.
 
 [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy?repo=github.com/SafwanGanz/Sonicos)
 [![Deploy to Heroku](https://www.herokucdn.com/deploy/button.svg)](https://heroku.com/deploy?template=https%3A%2F%2Fgithub.com%2FSafwanGanz%2FSonicos)
@@ -11,7 +11,6 @@ A Go WhatsApp bot built with whatsmeow. It stores WhatsApp session credentials i
 - Go 1.26 or newer for local builds
 - Docker for container builds
 - A WhatsApp account with linked devices enabled
-- Redis 7 or a compatible managed Redis service
 - `ffmpeg` and `ffprobe` in `PATH` (or `FFMPEG_PATH` set) for sticker and audio conversion
 - `DASHBOARD_PASSWORD` (optional) — set an alphanumeric or numeric password to enable the web onboarding & management dashboard (leave empty on a local PC/VPS to run terminal-only QR pairing)
 
@@ -19,7 +18,6 @@ A Go WhatsApp bot built with whatsmeow. It stores WhatsApp session credentials i
 
 ```sh
 cp .env.example .env
-docker compose up -d redis
 set -a && . ./.env && set +a
 go run ./cmd/bot
 ```
@@ -45,14 +43,14 @@ Send `!help` or `!menu` in WhatsApp to view the categorized command menu:
 
 The runtime is split into explicit layers:
 
-- `cmd/bot` wires configuration, storage, Redis, commands, and the WhatsApp adapter.
+- `cmd/bot` wires configuration, storage, commands, and the WhatsApp adapter.
 - `internal/application` handles command dispatch, timeouts, idempotency, and unknown-command responses.
-- `internal/whatsapp` owns the whatsmeow connection, bounded worker pool, pairing, media/group adapters, and codec boundary.
+- `internal/whatsapp` owns the whatsmeow connection, bounded worker pool, the durable database-backed message queue (persist-before-process, atomic claim, bounded retries with backoff, crash recovery), pairing, media/group adapters, and codec boundary.
 - `internal/whatsapp/codec.go` converts WhatsApp protobuf events to command inputs and serializes quoted WhatsApp replies.
 - `internal/command` provides the thread-safe command registry and handler contracts.
-- `internal/plugins` contains command plugins (`help`, `ping`, `sticker`, `group`).
+- `internal/plugins` contains command plugins (`help`, `ping`, `sticker`, `studio`, `moderation`, `group`, `downloader`, `tts`).
 - `internal/sticker` handles `ffmpeg`/`ffprobe` WebP and Opus conversion.
-- `internal/idempotency` implements the Redis-backed idempotency contract.
+- `internal/idempotency` implements the in-memory idempotency contract (a second layer beneath the durable queue).
 
 Application processing is independent of whatsmeow protobuf types. WhatsApp-specific encoding and decoding stays at the transport adapter boundary, making command processing easier to test and extend.
 
@@ -141,12 +139,12 @@ The Docker image pre-installs all runtime dependencies:
 - `Python 3` + `edge-tts` PyPI CLI — `!tts` text-to-speech synthesis
 
 ### Storage Modes (Auto-Detected)
-- **Local PC / VPS:** Uses `./data/sonicos.db` (SQLite3) + `REDIS_URL` (`redis://localhost:6379/0`) by default.
+- **Local PC / VPS:** Uses `./data/sonicos.db` (SQLite3) only.
 - **Railway Free Trial / Heroku with Supabase PostgreSQL (Recommended for Free Cloud):**
   1. Create a free project on [Supabase](https://supabase.com) and copy the **Session Pooler** (port `5432`) or **Transaction Pooler** (port `6543`) connection string.
-  2. Set `DATABASE_URL` in Railway/Heroku to that `postgresql://...` URL (Sonicos auto-detects `pgx`, SSL, and Supabase pooler settings—no mounted volume and no Redis service required).
+  2. Set `DATABASE_URL` in Railway/Heroku to that `postgresql://...` URL (Sonicos auto-detects `pgx`, SSL, and Supabase pooler settings—no mounted volume required).
   3. Set `DASHBOARD_PASSWORD` to a strong alphanumeric or numeric value.
   4. Deploy, open the generated app URL, sign in with `DASHBOARD_PASSWORD`, and link WhatsApp via QR scan or phone number pairing. Both your WhatsApp session and all bot features (`!sreact`, shields, bans, strikes, studio) survive restarts and redeployments permanently.
 - **Railway Free Trial / Heroku with Nothing Attached (Ephemeral Bypass):**
-  - If neither a mounted volume (`RAILWAY_VOLUME_MOUNT_PATH`), Redis, nor Postgres is attached, Sonicos detects the volume-less cloud environment automatically and runs all storage-backed features (`!sreact`, shields, moderation, studio) using the container SQLite database + in-memory idempotency. Note that container restarts/redeploys will reset ephemeral container storage until you attach a PostgreSQL `DATABASE_URL` or a `/app/data` volume.
-- **Railway Paid Plan with Volume + Redis:** Attach Redis (`REDIS_URL`) and a persistent volume at `/app/data` if you prefer SQLite + Redis; keep the replica count at `1` when using SQLite.
+  - If neither a mounted volume (`RAILWAY_VOLUME_MOUNT_PATH`) nor Postgres is attached, Sonicos detects the volume-less cloud environment automatically and runs all storage-backed features (`!sreact`, shields, moderation, studio) using the container SQLite database. Note that container restarts/redeploys will reset ephemeral container storage until you attach a PostgreSQL `DATABASE_URL` or a `/app/data` volume.
+- **Railway Paid Plan with Volume:** Attach a persistent volume at `/app/data` if you prefer SQLite; keep the replica count at `1` when using SQLite.

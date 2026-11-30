@@ -6,10 +6,13 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"time"
 
-	"github.com/SafwanGanz/Sonicos/internal/command"
-	"github.com/SafwanGanz/Sonicos/internal/sticker"
+	"github.com/SafwanGanz/Sonicos/internal/commands"
+	"github.com/SafwanGanz/Sonicos/internal/functions/sticker"
 )
+
+const stickerAttempts = 3
 
 var stickerConverter = sticker.NewConverter(os.Getenv("FFMPEG_PATH"))
 
@@ -34,12 +37,15 @@ func makeSticker(ctx context.Context, message command.Message, _ []string, reply
 	if message.MediaSource == nil {
 		return reply(ctx, command.Reply{Text: fmt.Sprintf("Attach or reply to an image or video, then send %ssticker.", botPrefix())})
 	}
-	media, err := message.MediaSource.Download(ctx)
-	if err != nil {
-		slog.Error("load sticker source", "error", err)
-		return reply(ctx, command.Reply{Text: "Couldn't download the image or video. Try a different message and retry."})
-	}
-	converted, err := stickerConverter.ToWebP(ctx, media)
+	var converted command.Sticker
+	err := withRetry(ctx, stickerAttempts, func(ctx context.Context) error {
+		media, err := message.MediaSource.Download(ctx)
+		if err != nil {
+			return fmt.Errorf("download media: %w", err)
+		}
+		converted, err = stickerConverter.ToWebP(ctx, media)
+		return err
+	})
 	if err != nil {
 		slog.Error("create WebP sticker", "error", err)
 		return reply(ctx, command.Reply{Text: "Couldn't convert that media. Try a shorter video or another image."})
@@ -51,12 +57,15 @@ func makeAudioSticker(ctx context.Context, message command.Message, _ []string, 
 	if message.MediaSource == nil {
 		return reply(ctx, command.Reply{Text: fmt.Sprintf("Attach or reply to audio or a video with audio, then send %sstdio.", botPrefix())})
 	}
-	media, err := message.MediaSource.Download(ctx)
-	if err != nil {
-		slog.Error("load audio sticker source", "error", err)
-		return reply(ctx, command.Reply{Text: "Couldn't download the audio or video. Try a different message and retry."})
-	}
-	converted, err := stickerConverter.ToSoundSticker(ctx, media)
+	var converted command.Sticker
+	err := withRetry(ctx, stickerAttempts, func(ctx context.Context) error {
+		media, err := message.MediaSource.Download(ctx)
+		if err != nil {
+			return fmt.Errorf("download audio: %w", err)
+		}
+		converted, err = stickerConverter.ToSoundSticker(ctx, media)
+		return err
+	})
 	if err != nil {
 		slog.Error("create sound sticker", "error", err)
 		return reply(ctx, command.Reply{Text: "Couldn't convert that media into a sound sticker. It must be audio or a video with an audio track."})
@@ -76,6 +85,30 @@ func makeAudioSticker(ctx context.Context, message command.Message, _ []string, 
 		"waveform_peak", peak,
 	)
 	return reply(ctx, command.Reply{Sticker: &converted})
+}
+
+// withRetry runs fn up to attempts times with linear backoff, stopping early if
+// the context is cancelled. It exists to absorb transient download/decrypt and
+// cold-start ffmpeg failures that previously made the first sticker request fail.
+func withRetry(ctx context.Context, attempts int, fn func(context.Context) error) error {
+	if attempts < 1 {
+		attempts = 1
+	}
+	var err error
+	for i := 0; i < attempts; i++ {
+		if err = fn(ctx); err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(time.Duration(i+1) * 400 * time.Millisecond):
+		}
+	}
+	return err
 }
 
 func botPrefix() string {
