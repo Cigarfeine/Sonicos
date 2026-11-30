@@ -19,8 +19,8 @@ import (
 	"time"
 
 	"github.com/SafwanGanz/Sonicos/cmd/static"
-	"github.com/SafwanGanz/Sonicos/internal/audit"
-	"github.com/SafwanGanz/Sonicos/internal/command"
+	"github.com/SafwanGanz/Sonicos/internal/commands"
+	"github.com/SafwanGanz/Sonicos/internal/observability/audit"
 	"github.com/SafwanGanz/Sonicos/internal/whatsapp"
 	"go.mau.fi/whatsmeow/types"
 	"rsc.io/qr"

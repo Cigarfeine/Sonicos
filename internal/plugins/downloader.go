@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SafwanGanz/Sonicos/internal/command"
-	"github.com/SafwanGanz/Sonicos/internal/downloader"
+	"github.com/SafwanGanz/Sonicos/internal/commands"
+	"github.com/SafwanGanz/Sonicos/internal/functions/downloader"
 )
 
 func init() {

@@ -12,11 +12,10 @@ import (
 type Config struct {
 	DatabaseDriver      string
 	DatabaseURL         string
-	RedisURL            string
-	RedisConfigured     bool
 	Prefix              string
 	Workers             int
 	QueueSize           int
+	CommandTimeout      time.Duration
 	LogLevel            string
 	DashboardPassword   string
 	Port                string
@@ -28,22 +27,6 @@ type Config struct {
 	AutoApproveRequests bool
 	BlockedNumbers      []string
 	OwnerJIDs           []string
-	AIAPIKey            string
-	AIBaseURL           string
-	AIModel             string
-	AISTTModel          string
-
-	GeminiWeb2APIEnabled    bool
-	GeminiWeb2APIBaseURL    string
-	GeminiWeb2APIKey        string
-	GeminiWeb2APIModel      string
-	GeminiWeb2APIFallback   string
-	GeminiWeb2APITimeout    time.Duration
-	GeminiWeb2APIMaxRetries int
-	GeminiAPIKey            string
-	GeminiSTTModel          string
-	GeminiSTTFallbackModel  string
-	EdgeTTSVoice            string
 }
 
 func Load() (Config, error) {
@@ -69,20 +52,9 @@ func Load() (Config, error) {
 		dbURL = normalized
 	}
 
-	rawRedis := strings.TrimSpace(os.Getenv("REDIS_URL"))
-	redisURL := rawRedis
-	redisConfigured := rawRedis != ""
-	if redisURL == "" && platform == "" {
-
-		redisURL = "redis://localhost:6379/0"
-		redisConfigured = true
-	}
-
 	cfg := Config{
 		DatabaseDriver:      dbDriver,
 		DatabaseURL:         dbURL,
-		RedisURL:            redisURL,
-		RedisConfigured:     redisConfigured,
 		Prefix:              env("BOT_PREFIX", "!"),
 		LogLevel:            strings.ToLower(env("LOG_LEVEL", "info")),
 		DashboardPassword:   strings.TrimSpace(os.Getenv("DASHBOARD_PASSWORD")),
@@ -95,33 +67,12 @@ func Load() (Config, error) {
 		AutoApproveRequests: envBool("AUTO_APPROVE_REQUESTS", false),
 		BlockedNumbers:      splitCSV(os.Getenv("BLOCKED_NUMBERS")),
 		OwnerJIDs:           mergeCSV(splitCSV(os.Getenv("BOT_OWNER_JIDS")), splitCSV(os.Getenv("BOT_OWNER"))),
-		AIAPIKey:            strings.TrimSpace(os.Getenv("AI_API_KEY")),
-		AIBaseURL:           env("AI_BASE_URL", "https://api.openai.com/v1"),
-		AIModel:             env("AI_MODEL", "gpt-4o-mini"),
-		AISTTModel:          env("AI_STT_MODEL", "whisper-1"),
-
-		GeminiWeb2APIEnabled:   envBool("GEMINI_WEB2API_ENABLED", false),
-		GeminiWeb2APIBaseURL:   env("GEMINI_WEB2API_BASE_URL", "http://127.0.0.1:8081/v1"),
-		GeminiWeb2APIKey:       strings.TrimSpace(os.Getenv("GEMINI_WEB2API_API_KEY")),
-		GeminiWeb2APIModel:     env("GEMINI_WEB2API_MODEL", ""),
-		GeminiWeb2APIFallback:  env("GEMINI_WEB2API_FALLBACK_MODEL", "gemini-3.5-flash"),
-		GeminiAPIKey:           strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
-		GeminiSTTModel:         env("GEMINI_STT_MODEL", "gemini-2.5-flash"),
-		GeminiSTTFallbackModel: env("GEMINI_STT_FALLBACK_MODEL", "gemini-flash-lite"),
-		EdgeTTSVoice:           env("EDGE_TTS_VOICE", "en-US-AriaNeural"),
 	}
 
 	var err error
-	cfg.GeminiWeb2APITimeout, err = envDuration("GEMINI_WEB2API_TIMEOUT", 180*time.Second)
+	cfg.CommandTimeout, err = envDuration("COMMAND_TIMEOUT", 60*time.Second)
 	if err != nil {
 		return Config{}, err
-	}
-	cfg.GeminiWeb2APIMaxRetries, err = envInt("GEMINI_WEB2API_MAX_RETRIES", 2)
-	if err != nil {
-		return Config{}, err
-	}
-	if cfg.GeminiWeb2APIMaxRetries < 0 || cfg.GeminiWeb2APIMaxRetries > 10 {
-		return Config{}, fmt.Errorf("GEMINI_WEB2API_MAX_RETRIES must be between 0 and 10")
 	}
 	cfg.Workers, err = envInt("WORKERS", 8)
 	if err != nil {
@@ -147,6 +98,22 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("DATABASE_URL cannot be empty")
 	}
 	return cfg, nil
+}
+
+// Cloud reports the detected hosting platform, whether a persistent volume is
+// attached, and whether the runtime is ephemeral (volume-less cloud with SQLite).
+func Cloud() (platform string, hasPersistentVolume bool, ephemeral bool) {
+	platform, hasVolume := detectCloudPlatform()
+	dbDriver := DBDriver()
+	ephemeral = platform != "" && !hasVolume && dbDriver == "sqlite3"
+	return platform, hasVolume, ephemeral
+}
+
+// DBDriver returns the effective database driver (sqlite3 or pgx) from the
+// environment, without performing a full Load.
+func DBDriver() string {
+	dbURL := env("DATABASE_URL", "file:./data/sonicos.db?_foreign_keys=on&_journal_mode=WAL&_busy_timeout=5000")
+	return normalizeDriver(env("DATABASE_DRIVER", "sqlite3"), dbURL)
 }
 
 func detectCloudPlatform() (platform string, hasVolume bool) {

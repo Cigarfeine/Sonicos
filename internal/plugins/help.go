@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/SafwanGanz/Sonicos/internal/command"
+	command "github.com/SafwanGanz/Sonicos/internal/commands"
 )
 
 func init() {
@@ -20,18 +20,126 @@ func init() {
 	})
 }
 
-var categoryOrder = map[string]int{
-	"General":          1,
-	"Media & Stickers": 2,
-	"Group (Members)":  3,
-	"Group (Admins)":   4,
+const menuRule = "━━━━━━━━━━━━━━━━━━"
+
+type menuSection struct {
+	id    string
+	icon  string
+	title string
 }
 
-var categoryIcons = map[string]string{
-	"General":          "⚡",
-	"Media & Stickers": "🎨",
-	"Group (Members)":  "👥",
-	"Group (Admins)":   "🛡️",
+var menuSections = []menuSection{
+	{"core", "⚡", "CORE"},
+	{"sticker", "🎨", "STICKER ENGINE"},
+	{"group", "👥", "GROUP"},
+	{"admin", "🛡️", "ADMIN & SECURITY"},
+	{"moderation", "🔰", "MODERATION"},
+	{"download", "📡", "DOWNLOAD ENGINE"},
+}
+
+var moderationCommands = map[string]bool{
+	"bansticker":       true,
+	"unbansticker":     true,
+	"bannedstickers":   true,
+	"warnings":         true,
+	"resetwarns":       true,
+	"antiloud":         true,
+	"antilink":         true,
+	"antispam":         true,
+	"antistickerflood": true,
+	"shields":          true,
+}
+
+var shortDesc = map[string]string{
+	"help":             "Show this command index",
+	"ping":             "Live status & latency",
+	"sticker":          "Image or video to sticker",
+	"stdio":            "Audio or video to sound sticker",
+	"dub":              "Merge media with audio into a sound sticker",
+	"steal":            "Rebrand a replied sticker",
+	"toimg":            "Sticker to PNG image",
+	"tomp4":            "Animated sticker to MP4",
+	"toaudio":          "Extract audio from sticker or video",
+	"ptv":              "Media to circular video note",
+	"sreact":           "Sticker reaction library",
+	"tts":              "Text to speech",
+	"groupinfo":        "Group metadata & settings",
+	"admins":           "List and mention admins",
+	"add":              "Add members by number",
+	"addmode":          "Set who can add members",
+	"approval":         "Toggle join approval",
+	"approve":          "Approve join requests",
+	"del":              "Delete quoted message",
+	"demote":           "Demote admins to member",
+	"ephemeral":        "Set disappearing messages",
+	"hidetag":          "Mention all without tags",
+	"kick":             "Remove members",
+	"leave":            "Bot leaves the group",
+	"link":             "Get invite link",
+	"lock":             "Lock group info to admins",
+	"mute":             "Restrict messaging to admins",
+	"promote":          "Promote members to admin",
+	"reject":           "Reject join requests",
+	"requests":         "List join requests",
+	"revokelink":       "Reset invite link",
+	"setdesc":          "Change group description",
+	"setname":          "Change group name",
+	"setpp":            "Set group photo",
+	"tagall":           "Mention all members",
+	"unlock":           "Unlock group info",
+	"unmute":           "Allow all to message",
+	"welcome":          "Toggle welcome messages",
+	"bansticker":       "Blacklist a sticker",
+	"unbansticker":     "Remove sticker blacklist",
+	"bannedstickers":   "List blacklisted stickers",
+	"warnings":         "Check warning count",
+	"resetwarns":       "Reset warnings to 0",
+	"antiloud":         "Guard against loud audio",
+	"antilink":         "Toggle link blocking",
+	"antispam":         "Toggle flood protection",
+	"antistickerflood": "Toggle sticker flood guard",
+	"shields":          "Show moderation shields",
+	"dl":               "Download from supported sites",
+	"ig":               "Download Instagram media",
+	"mp4":              "YouTube video to MP4",
+	"mp3":              "YouTube audio to MP3",
+}
+
+func sectionFor(cmd command.Command) string {
+	cat := strings.TrimSpace(cmd.Category)
+	if cat == "" {
+		cat = "General"
+	}
+	switch cat {
+	case "General":
+		return "core"
+	case "Media & Stickers":
+		return "sticker"
+	case "Group (Members)":
+		return "group"
+	case "Media":
+		return "download"
+	case "Group (Admins)":
+		if moderationCommands[cmd.Name] {
+			return "moderation"
+		}
+		return "admin"
+	}
+	return "core"
+}
+
+func menuDescription(cmd command.Command) string {
+	if d, ok := shortDesc[cmd.Name]; ok && d != "" {
+		return d
+	}
+	d := cmd.Description
+	if i := strings.Index(d, "Usage:"); i >= 0 {
+		d = strings.TrimSpace(d[:i])
+	}
+	if i := strings.Index(d, " | "); i >= 0 {
+		d = strings.TrimSpace(d[:i])
+	}
+	return d
 }
 
 func help(ctx context.Context, _ command.Message, _ []string, reply command.ReplyFunc) error {
@@ -44,60 +152,43 @@ func help(ctx context.Context, _ command.Message, _ []string, reply command.Repl
 		prefix = "!"
 	}
 
+	commands := registry.Commands()
 	grouped := make(map[string][]command.Command)
-	for _, cmd := range registry.Commands() {
-		cat := strings.TrimSpace(cmd.Category)
-		if cat == "" {
-			cat = "General"
-		}
-		grouped[cat] = append(grouped[cat], cmd)
+	for _, cmd := range commands {
+		id := sectionFor(cmd)
+		grouped[id] = append(grouped[id], cmd)
 	}
-
-	categories := make([]string, 0, len(grouped))
-	for cat := range grouped {
-		categories = append(categories, cat)
-		sort.Slice(grouped[cat], func(i, j int) bool {
-			return grouped[cat][i].Name < grouped[cat][j].Name
+	for id := range grouped {
+		sort.Slice(grouped[id], func(i, j int) bool {
+			return grouped[id][i].Name < grouped[id][j].Name
 		})
 	}
-	sort.Slice(categories, func(i, j int) bool {
-		oi, okI := categoryOrder[categories[i]]
-		oj, okJ := categoryOrder[categories[j]]
-		if okI && okJ && oi != oj {
-			return oi < oj
-		}
-		if okI != okJ {
-			return okI
-		}
-		return categories[i] < categories[j]
-	})
 
 	var out strings.Builder
-	out.WriteString("╔══════════════════════╗\n")
-	out.WriteString("   🤖 *SONICOS BOT MENU*\n")
-	out.WriteString("╚══════════════════════╝\n")
-	fmt.Fprintf(&out, "Prefix: `%s`  •  Total: *%d* commands\n", prefix, len(registry.Commands()))
+	out.WriteString("*SONICOS // COMMAND INDEX*\n")
+	out.WriteString(menuRule + "\n")
+	fmt.Fprintf(&out, "PREFIX %s • TOTAL %d\n", prefix, len(commands))
 
-	for _, cat := range categories {
-		icon := categoryIcons[cat]
-		if icon == "" {
-			icon = "📌"
+	for _, sec := range menuSections {
+		cmds := grouped[sec.id]
+		if len(cmds) == 0 {
+			continue
 		}
-		fmt.Fprintf(&out, "\n%s *%s*\n", icon, strings.ToUpper(cat))
-		out.WriteString("──────────────────────\n")
-		for _, cmd := range grouped[cat] {
-			aliasText := ""
-			if len(cmd.Aliases) > 0 {
-				prefixed := make([]string, len(cmd.Aliases))
-				for i, a := range cmd.Aliases {
-					prefixed[i] = prefix + a
-				}
-				aliasText = fmt.Sprintf(" _(%s)_", strings.Join(prefixed, ", "))
+		out.WriteString("\n")
+		fmt.Fprintf(&out, "%s *%s*\n", sec.icon, sec.title)
+		for _, cmd := range cmds {
+			tokens := make([]string, 0, 1+len(cmd.Aliases))
+			tokens = append(tokens, prefix+cmd.Name)
+			for _, a := range cmd.Aliases {
+				tokens = append(tokens, prefix+a)
 			}
-			fmt.Fprintf(&out, "▸ `%s%s`%s\n   _%s_\n", prefix, cmd.Name, aliasText, cmd.Description)
+			fmt.Fprintf(&out, "› %s — _%s_\n", strings.Join(tokens, " · "), menuDescription(cmd))
 		}
 	}
 
-	out.WriteString("\n💡 _Tip: Reply to media or messages when using sticker or moderation commands._")
+	out.WriteString("\n" + menuRule + "\n")
+	out.WriteString("SONICOS / WHATSAPP BOT\n\n")
+	out.WriteString("TIP: Reply to media when required.\n")
+	out.WriteString("NOTE: Admin commands require appropriate permissions.")
 	return reply(ctx, command.Reply{Text: out.String()})
 }
