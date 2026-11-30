@@ -1,150 +1,180 @@
-# Sonicos WhatsApp Bot
+# Sonicos
 
-A Go WhatsApp bot built with whatsmeow. It stores WhatsApp session credentials in SQLite (or PostgreSQL), persists every inbound message to a durable database-backed queue before processing (with idempotency, bounded retries, and crash recovery), and loads commands as separate Go plugins.
+A WhatsApp bot written in Go using [whatsmeow](https://github.com/tulir/whatsmeow). It links to a real WhatsApp account, processes messages through a durable database-backed queue, and includes an embedded web dashboard for onboarding and management.
 
-[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy?repo=github.com/SafwanGanz/Sonicos)
-[![Deploy to Heroku](https://www.herokucdn.com/deploy/button.svg)](https://heroku.com/deploy?template=https%3A%2F%2Fgithub.com%2FSafwanGanz%2FSonicos)
+This is the complete practical guide: requirements, configuration, local setup, Supabase database setup, Railway/Heroku deployment, backups, tuning, monitoring, troubleshooting, and security.
 
+---
 
 ## Requirements
 
-- Go 1.26 or newer for local builds
-- Docker for container builds
-- A WhatsApp account with linked devices enabled
-- `ffmpeg` and `ffprobe` in `PATH` (or `FFMPEG_PATH` set) for sticker and audio conversion
-- `DASHBOARD_PASSWORD` (optional) — set an alphanumeric or numeric password to enable the web onboarding & management dashboard (leave empty on a local PC/VPS to run terminal-only QR pairing)
+- **Go 1.26+** for local builds.
+- **Docker** (optional) for container builds.
+- **ffmpeg** and **ffprobe** on `PATH` (or set `FFMPEG_PATH`) for sticker/audio conversion.
+- A **WhatsApp account** — you link it after the bot starts (QR or phone-number pairing).
+- A **PostgreSQL database** (Supabase) for cloud hosting, or nothing extra for local SQLite.
 
-## Run locally
+---
+
+## Configuration
+
+Configuration is entirely environment-based. `.env.example` contains the full annotated list.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DATABASE_DRIVER` | `sqlite3` | `sqlite3` or `pgx` (PostgreSQL). Auto-detected from `DATABASE_URL`. |
+| `DATABASE_URL` | `file:./data/sonicos.db?...` | SQLite path or `postgresql://...` connection string. |
+| `BOT_PREFIX` | `!` | Command prefix. |
+| `DASHBOARD_PASSWORD` | _(empty)_ | Enables the web dashboard when set. Empty = terminal-only QR pairing. |
+| `PORT` | `8080` | HTTP port. Provided automatically by Railway/Heroku — do not set it there. |
+| `WORKERS` | `8` | Concurrent message workers (1–256). |
+| `QUEUE_SIZE` | `512` | In-memory queue buffer (must be ≥ `WORKERS`). |
+| `COMMAND_TIMEOUT` | `60s` | Per-command timeout (e.g. `60s`, `90s`). |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`. |
+| `FFMPEG_PATH` | `ffmpeg` | Path to the ffmpeg binary. |
+| `BOT_OWNER` | _(empty)_ | Owner phone number. |
+| `BOT_OWNER_JIDS` | _(empty)_ | Comma-separated owner numbers/JIDs (merged with `BOT_OWNER`). |
+| `AUTO_APPROVE_REQUESTS` | `false` | Auto-approve group join requests (`true`/`1`/`yes`). |
+| `BLOCKED_NUMBERS` | _(empty)_ | Comma-separated numbers to auto-reject. |
+| `CORS_ALLOWED_ORIGINS` | _(empty)_ | Extra allowed CORS origins (same-origin always allowed). |
+
+> **Never commit `.env`.** It is gitignored because it holds your database URL and dashboard password. On Railway/Heroku, set these as environment variables in the host dashboard.
+
+---
+
+## Run locally (SQLite)
 
 ```sh
 cp .env.example .env
+# edit .env to change prefix, owner, etc. (optional)
 set -a && . ./.env && set +a
-go run ./cmd/bot
+go run ./cmd/sonicos
 ```
 
-On the first run, scan the QR code from WhatsApp's **Linked devices** screen. The WhatsApp session is saved to `data/sonicos.db`. Keep this file private: it contains linked-device credentials.
+On first start, scan the QR code from **WhatsApp → Linked devices**. The session is stored in `data/sonicos.db` — keep it private, it contains linked-device credentials.
 
-Build the binary with:
+Build a binary:
 
 ```sh
 go vet ./...
-go build -o bin/sonicos ./cmd/bot
+go build -o bin/sonicos ./cmd/sonicos
 ```
 
-## Commands
+---
 
-Send `!help` or `!menu` in WhatsApp to view the categorized command menu:
+## Create the Supabase database
 
-- **General**: `!help` (`!menu`, `!commands`), `!ping`
-- **Media & Stickers**: `!sticker` (`!s`), `!stdio` (`!audiosticker`)
-- **Group Management**: `!groupinfo`, `!admins`, `!tagall`, `!hidetag`, `!add`, `!kick`, `!promote`, `!demote`, `!mute`, `!unmute`, `!lock`, `!unlock`, `!setname`, `!setdesc`, `!setpp`, `!link`, `!revokelink`, `!approval`, `!requests`, `!approve`, `!reject`, `!addmode`, `!ephemeral`, `!del`, `!leave`
+1. Create a free project at [supabase.com](https://supabase.com).
+2. In the project, click **Connect** and copy a connection string:
+   - **Session pooler** (port `5432`) — recommended for a long-running bot.
+   - **Transaction pooler** (port `6543`) — also works.
+   - **Direct** connection (`db.<ref>.supabase.co:5432`) — also works.
+3. The URL looks like:
+   ```
+   postgresql://postgres.<ref>:<password>@<host>:5432/postgres
+   ```
+4. Sonicos auto-detects PostgreSQL from the URL and applies the required SSL and pooler settings. No volume is required.
 
-## Architecture
+No tables are created manually — the bot creates its schema on startup.
 
-The runtime is split into explicit layers:
+---
 
-- `cmd/bot` wires configuration, storage, commands, and the WhatsApp adapter.
-- `internal/application` handles command dispatch, timeouts, idempotency, and unknown-command responses.
-- `internal/whatsapp` owns the whatsmeow connection, bounded worker pool, the durable database-backed message queue (persist-before-process, atomic claim, bounded retries with backoff, crash recovery), pairing, media/group adapters, and codec boundary.
-- `internal/whatsapp/codec.go` converts WhatsApp protobuf events to command inputs and serializes quoted WhatsApp replies.
-- `internal/command` provides the thread-safe command registry and handler contracts.
-- `internal/plugins` contains command plugins (`help`, `ping`, `sticker`, `studio`, `moderation`, `group`, `downloader`, `tts`).
-- `internal/sticker` handles `ffmpeg`/`ffprobe` WebP and Opus conversion.
-- `internal/idempotency` implements the in-memory idempotency contract (a second layer beneath the durable queue).
+## Deploy to Railway
 
-Application processing is independent of whatsmeow protobuf types. WhatsApp-specific encoding and decoding stays at the transport adapter boundary, making command processing easier to test and extend.
+1. Push this repo to GitHub and create a new Railway project from it. Railway builds the root `Dockerfile` (see `railway.toml`).
+2. In **Variables**, add:
+   - `DATABASE_URL` = your Supabase connection string
+   - `DASHBOARD_PASSWORD` = a strong password
+   - `BOT_OWNER` = your phone number (optional)
+   - `BOT_PREFIX` = `!` (optional)
+   - **Do not** set `PORT` — Railway provides it.
+3. Deploy. Open the generated public URL, sign in with `DASHBOARD_PASSWORD`, and link WhatsApp via QR or phone-number pairing.
 
-## Web Dashboard & Onboarding
+`railway.toml` points the health check at `/health`.
 
-The bot includes an embedded web onboarding dashboard (`cmd/static/index.html`) served on `$PORT` (default `8080`) when `DASHBOARD_PASSWORD` is configured.
+---
 
-- **PC / VPS (Terminal Mode)**: Leave `DASHBOARD_PASSWORD` empty in `.env`. No HTTP dashboard port is opened, and WhatsApp pairing uses the terminal QR code directly.
-- **Railway / Heroku (Web Onboarding)**: Set `DASHBOARD_PASSWORD` in your environment variables, open the generated app URL, sign in, and link WhatsApp using either the **QR Code** or **Phone Number Pairing Code**. Terminal QR remains active at the same time.
-- If `PORT` is set by a cloud host while `DASHBOARD_PASSWORD` is still empty, the dashboard stays locked (`503`) with a setup notice and exposes `/health` (`200`) so container health checks remain green.
+## Deploy to Heroku
 
-### Dashboard login
+1. Create a new Heroku app and deploy this repo (the `Dockerfile` is used via `heroku.yml`).
+2. In **Settings → Config Vars**, add:
+   - `DATABASE_URL` = your Supabase connection string
+   - `DASHBOARD_PASSWORD` = a strong password
+   - `BOT_OWNER` = your phone number (optional)
+   - **Do not** set `PORT` — Heroku provides it.
+3. Open the app URL, sign in with `DASHBOARD_PASSWORD`, and link WhatsApp.
 
-Set a strong alphanumeric or numeric password in `DASHBOARD_PASSWORD`:
+---
 
-```sh
-export DASHBOARD_PASSWORD=your-secure-password
-go run ./cmd/bot
-```
+## Web dashboard
 
-Then open `http://localhost:8080`.
+The embedded console is served at `/` on `$PORT`.
 
-### Dashboard features
+- **With `DASHBOARD_PASSWORD` set** — the dashboard is enabled. Open the app URL, sign in, and link WhatsApp by QR or phone number.
+- **With `DASHBOARD_PASSWORD` empty** — the dashboard is disabled; pairing uses the terminal QR in the logs. `/health` still returns `200` so host health checks pass.
 
-- **Overview**: Bot connection status, WhatsApp account info, uptime, message/group/user counts, moderation stats, recent activity, service health
-- **Connection**: QR code scan or phone number pairing to link WhatsApp; reconnect/disconnect/unlink
-- **Settings**: Bot name, command prefix, description, language, timezone, auto-start, maintenance mode
-- **Commands**: List commands, change prefix, enable/disable commands, set permissions (everyone/admins/owner)
-- **Groups**: List groups, enable/disable bot per group, welcome messages, moderation, admin-only commands
-- **Moderation**: Enable/disable media moderation, view enrolled media references, view detections (high-confidence and possible), review/confirm or dismiss detections, warning thresholds, auto-delete, removal on final violation, dry-run mode
-- **Users**: View user warning counts and moderation history, reset warnings
-- **Activity Logs**: Searchable, filterable, paginated log of connection events, command activity, config changes, moderation events, API errors
+The dashboard covers connection/pairing, bot and per-group settings, welcome messages, moderation review, user warnings, and activity logs, with live updates over Server-Sent Events.
 
-### Live updates
+---
 
-The dashboard uses Server-Sent Events (`/events`) with a polling fallback to reflect backend state without page refreshes: WhatsApp connection status, QR changes, pairing progress, bot status, recent activity, moderation events.
+## Backups and the WhatsApp session
 
-### API endpoints
+Your linked WhatsApp session lives in the database (a `whatsmeow_*` table in Postgres, or `data/sonicos.db` for SQLite). This is the most important thing to protect.
 
-All API endpoints require an authenticated session cookie (`sonicos_session`). Set via `POST /auth/login` with `{ "password": "..." }`.
+- **With Supabase** — the session persists across restarts and redeploys automatically. Use Supabase's built-in backups/PITR for extra safety.
+- **With SQLite** — back up `data/sonicos.db` regularly. Because it is a single file, stop the bot (or copy the `-wal`/`-shm` files too) before copying to avoid a partial snapshot.
+- If the session is lost, you simply re-link by scanning a new QR code; no data is migrated automatically.
 
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/auth/login` | POST | Sign in with dashboard password |
-| `/auth/logout` | POST | Sign out |
-| `/auth/me` | GET | Check authentication status |
-| `/status` | GET | Bot connection status and stats |
-| `/events` | GET | SSE live updates |
-| `/qr` | GET | WhatsApp QR code data |
-| `/connection/qr/refresh` | POST | Request a fresh QR code |
-| `/pair` | POST | Phone number pairing (`{country_code, phone_number}`) |
-| `/connection/reconnect` | POST | Reconnect WhatsApp |
-| `/connection/disconnect` | POST | Disconnect WhatsApp |
-| `/connection/unlink` | POST | Unlink WhatsApp account |
-| `/settings` | GET/PUT | Bot settings |
-| `/commands/prefix` | POST | Change command prefix |
-| `/commands` | GET | List commands |
-| `/commands/{name}` | PATCH | Update command (enabled/permission) |
-| `/groups` | GET | List groups |
-| `/groups/{id}` | GET/PATCH | Group details and settings |
-| `/moderation/settings` | GET/PUT | Moderation configuration |
-| `/moderation/enrolled` | GET | List enrolled media references |
-| `/moderation/enrolled/{id}` | DELETE | Remove an enrolled reference |
-| `/moderation/matches` | GET | List detections (`?tier=high\|possible`) |
-| `/moderation/matches/{id}/review` | POST | Confirm or dismiss a detection |
-| `/moderation/history` | GET | Moderation action history |
-| `/users` | GET | List users |
-| `/users/{jid}/history` | GET | User moderation history |
-| `/users/{jid}/warnings/reset` | POST | Reset user warnings |
-| `/logs` | GET | Activity logs |
+---
 
-### Security
+## Performance and tuning
 
-- Never expose `DASHBOARD_PASSWORD` or WhatsApp session credentials in the frontend
-- Sessions use random opaque server-side tokens stored in `HttpOnly`, `SameSite=Lax` cookies (with `Secure` automatically enabled over HTTPS/reverse proxies)
-- Login attempts are rate-limited per IP and all authentication, onboarding, and administrative actions emit tamper-evident SHA-256 hash-chained structured JSON audit logs
-- Same-origin CORS and origin verification are enforced by default (extend with `CORS_ALLOWED_ORIGINS` only if hosting the UI separately)
-- Do not store secrets in browser localStorage
+- **Workers / queue** — increase `WORKERS` (and keep `QUEUE_SIZE` ≥ `WORKERS`) on CPU-heavy hosts with many groups; lower them on small instances to save memory.
+- **Command timeout** — raise `COMMAND_TIMEOUT` (e.g. `90s`–`180s`) if large stickers/videos or TTS jobs time out on slow CPUs.
+- **ffmpeg** — media conversion is CPU-bound; a host with more cores handles sticker/TTS/download load better.
+- **Postgres pooler** — prefer the Session pooler (`5432`) for a persistent bot; the Transaction pooler (`6543`) works but is tuned for short queries.
+- **Logging** — use `LOG_LEVEL=warn` in production to reduce noise, `debug` when diagnosing.
 
-## Deploy to Railway / Heroku (With or Without Volumes)
+---
 
-The Railway configuration builds the root [Dockerfile](Dockerfile) and restarts the service after failures.
+## Updating and redeploying
 
-The Docker image pre-installs all runtime dependencies:
-- `ffmpeg` — sticker/audio conversion and TTS waveform encoding
-- `Python 3` + `edge-tts` PyPI CLI — `!tts` text-to-speech synthesis
+- **Railway** — push to the connected GitHub branch; Railway rebuilds and redeploys. Database-backed state is preserved.
+- **Heroku** — push to the `main` branch (or trigger a redeploy); state in Supabase is preserved.
+- **Local** — `git pull`, then `go run ./cmd/sonicos` (or rebuild the binary).
+- After changing environment variables, redeploy/restart so the new values take effect.
 
-### Storage Modes (Auto-Detected)
-- **Local PC / VPS:** Uses `./data/sonicos.db` (SQLite3) only.
-- **Railway Free Trial / Heroku with Supabase PostgreSQL (Recommended for Free Cloud):**
-  1. Create a free project on [Supabase](https://supabase.com) and copy the **Session Pooler** (port `5432`) or **Transaction Pooler** (port `6543`) connection string.
-  2. Set `DATABASE_URL` in Railway/Heroku to that `postgresql://...` URL (Sonicos auto-detects `pgx`, SSL, and Supabase pooler settings—no mounted volume required).
-  3. Set `DASHBOARD_PASSWORD` to a strong alphanumeric or numeric value.
-  4. Deploy, open the generated app URL, sign in with `DASHBOARD_PASSWORD`, and link WhatsApp via QR scan or phone number pairing. Both your WhatsApp session and all bot features (`!sreact`, shields, bans, strikes, studio) survive restarts and redeployments permanently.
-- **Railway Free Trial / Heroku with Nothing Attached (Ephemeral Bypass):**
-  - If neither a mounted volume (`RAILWAY_VOLUME_MOUNT_PATH`) nor Postgres is attached, Sonicos detects the volume-less cloud environment automatically and runs all storage-backed features (`!sreact`, shields, moderation, studio) using the container SQLite database. Note that container restarts/redeploys will reset ephemeral container storage until you attach a PostgreSQL `DATABASE_URL` or a `/app/data` volume.
-- **Railway Paid Plan with Volume:** Attach a persistent volume at `/app/data` if you prefer SQLite; keep the replica count at `1` when using SQLite.
+---
+
+## Monitoring and health
+
+- The service exposes `GET /health` (always `200`) — wire this into your host's health check (Railway already does via `railway.toml`).
+- Watch the structured JSON logs for `WhatsApp connected`, pairing QR output, and any `level":"error"` lines.
+- The dashboard's overview shows connection status, uptime, and recent activity.
+
+---
+
+## Troubleshooting
+
+- **`ERROR: type "blob" does not exist (SQLSTATE 42704)` on startup** — the queue table used a SQLite-only `BLOB` column. This is fixed: the column is `bytea` on PostgreSQL and `blob` on SQLite. Run a build that includes the fix.
+- **502 / web console not reachable** — the console requires `DASHBOARD_PASSWORD`. Set it in the host's variables and redeploy. `/health` stays `200`.
+- **Dashboard shows "disabled"** — `DASHBOARD_PASSWORD` is empty. Set it and restart.
+- **WhatsApp disconnects after every redeploy** — the session is stored in the database. With SQLite on an ephemeral container it is lost on redeploy; use Supabase `DATABASE_URL` (or a volume) to persist it.
+- **Sticker/TTS/download commands fail** — ensure `ffmpeg`/`ffprobe` are installed (they are in the Docker image) and `FFMPEG_PATH` is correct.
+- **Slow or timing-out commands** — increase `COMMAND_TIMEOUT` and `WORKERS` as above.
+
+---
+
+## Security
+
+- Do not commit `.env`, `data/`, or any `*.db` file — they are gitignored.
+- Keep `DASHBOARD_PASSWORD` and the database URL only in your host's environment variables.
+- The WhatsApp session grants access to your linked account; treat it as a secret.
+- Dashboard sessions use opaque server-side tokens in `HttpOnly`, `SameSite=Lax` cookies (`Secure` over HTTPS). Login is rate-limited per IP, and administrative actions emit audit logs.
+- Same-origin CORS is enforced by default; extend with `CORS_ALLOWED_ORIGINS` only if hosting the UI separately.
+
+---
+
+## License
+
+See [LICENSE](LICENSE).
