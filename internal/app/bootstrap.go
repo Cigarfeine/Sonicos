@@ -119,15 +119,34 @@ func (a *App) buildServer() *http.Server {
 		apiServer.SetStorageInfo(cfg.DatabaseDriver, modBackend, persistent, cfg.CloudPlatform)
 		a.bot.SetEventListener(apiServer.HandleBotEvent)
 		a.audit.Record("system", "info", "system", "web-dashboard", "dashboard_started", "success", "", "web onboarding dashboard enabled", map[string]any{"port": cfg.Port})
-		return &http.Server{Addr: ":" + cfg.Port, Handler: apiServer.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
+		return a.newServer(apiServer.Handler())
 	case cfg.PortExplicit:
-		a.logger.Warn("web dashboard disabled (DASHBOARD_PASSWORD not set); binding PORT with locked health server", "port", cfg.Port)
+		a.logger.Warn("web dashboard disabled (DASHBOARD_PASSWORD not set); binding PORT with locked health server",
+			"port", cfg.Port,
+			"fix", "set DASHBOARD_PASSWORD in Railway environment variables and redeploy to restore the web console",
+		)
 		a.audit.Record("system", "warning", "system", "web-dashboard", "dashboard_disabled_cloud_port", "success", "", "DASHBOARD_PASSWORD empty; locked health endpoint bound on PORT", map[string]any{"port": cfg.Port})
-		return &http.Server{Addr: ":" + cfg.Port, Handler: api.NewDisabledHandler(a.audit), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
+		return a.newServer(api.NewDisabledHandler(a.audit))
 	default:
-		a.logger.Info("web dashboard disabled (DASHBOARD_PASSWORD not set); terminal pairing active")
-		a.audit.Record("system", "info", "system", "web-dashboard", "dashboard_disabled", "success", "", "web dashboard disabled; terminal pairing mode active", nil)
-		return nil
+		a.logger.Warn("web dashboard disabled (DASHBOARD_PASSWORD not set); binding PORT with locked health server",
+			"port", cfg.Port,
+			"fix", "set DASHBOARD_PASSWORD to enable the web console",
+		)
+		a.audit.Record("system", "warning", "system", "web-dashboard", "dashboard_disabled", "success", "", "DASHBOARD_PASSWORD empty; locked health endpoint bound on PORT", map[string]any{"port": cfg.Port})
+		return a.newServer(api.NewDisabledHandler(a.audit))
+	}
+}
+
+// newServer builds the production HTTP server bound to the configured PORT
+// (Railway's dynamic PORT or 8080). WriteTimeout is intentionally omitted so
+// long-lived Server-Sent Events (/events) are not cut off.
+func (a *App) newServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              ":" + a.cfg.Port,
+		Handler:           handler,
+		ReadTimeout:       15 * time.Second,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 }
 

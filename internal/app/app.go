@@ -10,11 +10,13 @@ import (
 func (a *App) Run(ctx context.Context) error {
 	if a.server != nil {
 		go func() {
-			a.logger.Info("HTTP server starting", "port", a.cfg.Port)
+			a.logger.Info("HTTP server starting", "addr", a.server.Addr, "port", a.cfg.Port)
 			if err := a.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				a.logger.Error("HTTP server failed", "error", err)
+				a.logger.Error("HTTP server failed", "addr", a.server.Addr, "error", err)
 			}
 		}()
+	} else {
+		a.logger.Warn("HTTP server not configured; web console unavailable")
 	}
 
 	a.logger.Info("starting WhatsApp bot",
