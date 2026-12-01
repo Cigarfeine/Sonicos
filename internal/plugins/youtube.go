@@ -40,7 +40,7 @@ func downloadMP4Handler(ctx context.Context, message command.Message, args []str
 		return reply(ctx, command.Reply{Text: "Usage: !mp4 <youtube_url>"})
 	}
 
-	data, _, err := downloadYTDLP(ctx, rawURL, false)
+	mf, err := downloadYTDLP(ctx, rawURL, false)
 	if err != nil {
 		slog.Error("youtube mp4 download failed", "url", rawURL, "error", err)
 		return reply(ctx, command.Reply{Text: fmt.Sprintf("Download failed: %v", err)})
@@ -51,11 +51,11 @@ func downloadMP4Handler(ctx context.Context, message command.Message, args []str
 
 	return reply(ctx, command.Reply{
 		Video: &command.VideoReply{
-			Data:    data,
+			Data:    mf.Data,
 			Caption: caption,
-			Seconds: 0,
-			Width:   0,
-			Height:  0,
+			Seconds: uint32(mf.Info.Duration + 0.5),
+			Width:   uint32(mf.Info.Width),
+			Height:  uint32(mf.Info.Height),
 		},
 	})
 }
@@ -70,7 +70,7 @@ func downloadMP3Handler(ctx context.Context, message command.Message, args []str
 		return reply(ctx, command.Reply{Text: "Usage: !mp3 <youtube_url>"})
 	}
 
-	data, mimeType, err := downloadYTDLP(ctx, rawURL, true)
+	mf, err := downloadYTDLP(ctx, rawURL, true)
 	if err != nil {
 		slog.Error("youtube mp3 download failed", "url", rawURL, "error", err)
 		return reply(ctx, command.Reply{Text: fmt.Sprintf("Download failed: %v", err)})
@@ -78,16 +78,17 @@ func downloadMP3Handler(ctx context.Context, message command.Message, args []str
 
 	return reply(ctx, command.Reply{
 		Audio: &command.AudioReply{
-			Data:     data,
-			MIMEType: mimeType,
+			Data:     mf.Data,
+			MIMEType: mf.MimeType,
+			Seconds:  uint32(mf.Info.Duration + 0.5),
 		},
 	})
 }
 
-func downloadYTDLP(ctx context.Context, url string, audioOnly bool) ([]byte, string, error) {
+func downloadYTDLP(ctx context.Context, url string, audioOnly bool) (*mediaFile, error) {
 	tmpDir, err := os.MkdirTemp("", "ytdlp-*")
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	defer os.RemoveAll(tmpDir)
 
@@ -105,7 +106,6 @@ func downloadYTDLP(ctx context.Context, url string, audioOnly bool) ([]byte, str
 			"--no-warnings",
 			"--ignore-errors",
 			"--no-simulate",
-			url,
 		}
 	} else {
 
@@ -119,9 +119,10 @@ func downloadYTDLP(ctx context.Context, url string, audioOnly bool) ([]byte, str
 			"--no-warnings",
 			"--ignore-errors",
 			"--no-simulate",
-			url,
 		}
 	}
+	ytArgs = append(ytArgs, potProviderArgs()...)
+	ytArgs = append(ytArgs, url)
 
 	dlCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
@@ -134,49 +135,22 @@ func downloadYTDLP(ctx context.Context, url string, audioOnly bool) ([]byte, str
 		if !audioOnly && strings.Contains(string(output), "Requested format is not available") {
 			return downloadYTDLPFallback(dlCtx, tmpDir, url)
 		}
-		return nil, "", fmt.Errorf("yt-dlp failed: %v\n%s", err, truncateOutput(string(output)))
+		return nil, fmt.Errorf("yt-dlp failed: %v\n%s", err, truncateOutput(string(output)))
 	}
 
-	files, err := os.ReadDir(tmpDir)
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to read downloaded file: %w", err)
-	}
-
-	var downloadedFile string
-	for _, f := range files {
-		if !f.IsDir() {
-			downloadedFile = filepath.Join(tmpDir, f.Name())
-			break
-		}
-	}
-
-	if downloadedFile == "" {
-		return nil, "", fmt.Errorf("no file downloaded")
-	}
-
-	info, err := os.Stat(downloadedFile)
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to stat downloaded file: %w", err)
-	}
-
-	if info.Size() > maxFileSize {
-		return nil, "", fmt.Errorf("file too large (%s)", formatSize(info.Size()))
-	}
-
-	data, err := os.ReadFile(downloadedFile)
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to read downloaded file: %w", err)
+	path, ferr := firstFile(tmpDir)
+	if ferr != nil {
+		return nil, ferr
 	}
 
 	mimeType := "video/mp4"
 	if audioOnly {
 		mimeType = "audio/mpeg"
 	}
-
-	return data, mimeType, nil
+	return finalizeMedia(ctx, path, mimeType)
 }
 
-func downloadYTDLPFallback(ctx context.Context, tmpDir, url string) ([]byte, string, error) {
+func downloadYTDLPFallback(ctx context.Context, tmpDir, url string) (*mediaFile, error) {
 	outputTemplate := filepath.Join(tmpDir, "%(title)s.%(ext)s")
 	ytArgs := []string{
 		"-f", "best[ext=mp4]/best",
@@ -188,49 +162,23 @@ func downloadYTDLPFallback(ctx context.Context, tmpDir, url string) ([]byte, str
 		"--no-warnings",
 		"--ignore-errors",
 		"--no-simulate",
-		url,
 	}
+	ytArgs = append(ytArgs, potProviderArgs()...)
+	ytArgs = append(ytArgs, url)
 
 	cmd := exec.CommandContext(ctx, "yt-dlp", ytArgs...)
 	cmd.Dir = tmpDir
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		return nil, "", fmt.Errorf("yt-dlp fallback failed: %v\n%s", err, truncateOutput(string(output)))
+		return nil, fmt.Errorf("yt-dlp fallback failed: %v\n%s", err, truncateOutput(string(output)))
 	}
 
-	files, err := os.ReadDir(tmpDir)
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to read downloaded file: %w", err)
+	path, ferr := firstFile(tmpDir)
+	if ferr != nil {
+		return nil, ferr
 	}
-
-	var downloadedFile string
-	for _, f := range files {
-		if !f.IsDir() {
-			downloadedFile = filepath.Join(tmpDir, f.Name())
-			break
-		}
-	}
-
-	if downloadedFile == "" {
-		return nil, "", fmt.Errorf("no file downloaded")
-	}
-
-	info, err := os.Stat(downloadedFile)
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to stat downloaded file: %w", err)
-	}
-
-	if info.Size() > maxFileSize {
-		return nil, "", fmt.Errorf("file too large (%s)", formatSize(info.Size()))
-	}
-
-	data, err := os.ReadFile(downloadedFile)
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to read downloaded file: %w", err)
-	}
-
-	return data, "video/mp4", nil
+	return finalizeMedia(ctx, path, "video/mp4")
 }
 
 func extractTitleFromURL(url string) string {
