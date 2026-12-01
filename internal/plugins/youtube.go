@@ -96,31 +96,17 @@ func downloadYTDLP(ctx context.Context, url string, audioOnly bool) (*mediaFile,
 
 	var ytArgs []string
 	if audioOnly {
-		ytArgs = []string{
-			"-f", "bestaudio[ext=m4a]/bestaudio/best",
-			"--extract-audio",
-			"--audio-format", "mp3",
-			"--audio-quality", "5",
-			"-o", outputTemplate,
-			"--no-playlist",
-			"--no-warnings",
-			"--ignore-errors",
-			"--no-simulate",
-		}
+		ytArgs = append([]string{}, audioFormatArgs()...)
 	} else {
-
-		ytArgs = []string{
-			"-f", "best[ext=mp4][height<=720][vcodec^=avc1]/best[ext=mp4]/best[height<=720]/best",
-			"--recode-video", "mp4",
-			"--postprocessor-args", "ffmpeg:-movflags +faststart -c:v libx264 -preset ultrafast -c:a aac -b:a 128k",
-			"--max-filesize", "25M",
-			"-o", outputTemplate,
-			"--no-playlist",
-			"--no-warnings",
-			"--ignore-errors",
-			"--no-simulate",
-		}
+		ytArgs = append([]string{}, videoFormatArgs()...)
 	}
+	ytArgs = append(ytArgs,
+		"-o", outputTemplate,
+		"--no-playlist",
+		"--no-warnings",
+		"--ignore-errors",
+		"--no-simulate",
+	)
 	ytArgs = append(ytArgs, potProviderArgs()...)
 	ytArgs = append(ytArgs, url)
 
@@ -135,12 +121,16 @@ func downloadYTDLP(ctx context.Context, url string, audioOnly bool) (*mediaFile,
 		if !audioOnly && strings.Contains(string(output), "Requested format is not available") {
 			return downloadYTDLPFallback(dlCtx, tmpDir, url)
 		}
-		return nil, fmt.Errorf("yt-dlp failed: %v\n%s", err, truncateOutput(string(output)))
+		return nil, fmt.Errorf("yt-dlp failed: %v\n%s", err, string(output))
 	}
 
 	path, ferr := firstFile(tmpDir)
 	if ferr != nil {
 		return nil, ferr
+	}
+
+	if rerr := rejectAudioOnly(ctx, path, !audioOnly); rerr != nil {
+		return nil, rerr
 	}
 
 	mimeType := "video/mp4"
@@ -152,17 +142,14 @@ func downloadYTDLP(ctx context.Context, url string, audioOnly bool) (*mediaFile,
 
 func downloadYTDLPFallback(ctx context.Context, tmpDir, url string) (*mediaFile, error) {
 	outputTemplate := filepath.Join(tmpDir, "%(title)s.%(ext)s")
-	ytArgs := []string{
-		"-f", "best[ext=mp4]/best",
-		"--recode-video", "mp4",
-		"--postprocessor-args", "ffmpeg:-movflags +faststart -c:v libx264 -preset ultrafast -c:a aac -b:a 128k",
-		"--max-filesize", "25M",
+	ytArgs := append([]string{}, videoFormatArgs()...)
+	ytArgs = append(ytArgs,
 		"-o", outputTemplate,
 		"--no-playlist",
 		"--no-warnings",
 		"--ignore-errors",
 		"--no-simulate",
-	}
+	)
 	ytArgs = append(ytArgs, potProviderArgs()...)
 	ytArgs = append(ytArgs, url)
 
@@ -171,12 +158,15 @@ func downloadYTDLPFallback(ctx context.Context, tmpDir, url string) (*mediaFile,
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("yt-dlp fallback failed: %v\n%s", err, truncateOutput(string(output)))
+		return nil, fmt.Errorf("yt-dlp fallback failed: %v\n%s", err, string(output))
 	}
 
 	path, ferr := firstFile(tmpDir)
 	if ferr != nil {
 		return nil, ferr
+	}
+	if rerr := rejectAudioOnly(ctx, path, true); rerr != nil {
+		return nil, rerr
 	}
 	return finalizeMedia(ctx, path, "video/mp4")
 }
