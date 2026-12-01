@@ -20,6 +20,28 @@ func init() {
 		Description: "Stream a quoted song, speak text, or call a number into the group voice call (admins)",
 		Handler:     streamAudio,
 	})
+	command.Register(command.Command{
+		Name:        "end",
+		Aliases:     []string{"leave", "endcall"},
+		Category:    "Media & Stickers",
+		Description: "End the active voice call and leave the group voice chat (admins)",
+		Handler:     endCall,
+	})
+}
+
+// endCall hangs up the call the bot is in and leaves the group voice chat.
+func endCall(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	if _, ok, err := requireGroupAdmin(ctx, msg, reply, true); err != nil || !ok {
+		return err
+	}
+	if !streaming.Active() {
+		return reply(ctx, command.Reply{Text: "No active voice call to end."})
+	}
+	if err := streaming.End(ctx); err != nil {
+		slog.Error("end call failed", "chat", msg.Chat, "error", err)
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Couldn't end the call: %v", err)})
+	}
+	return reply(ctx, command.Reply{Text: "Ended the call and left the voice chat."})
 }
 
 func streamAudio(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
@@ -92,13 +114,20 @@ func streamAudio(ctx context.Context, msg command.Message, args []string, reply 
 		return reply(ctx, command.Reply{Text: "No other members to call in this group."})
 	}
 
+	wasActive := streaming.Active()
 	if err := streaming.Stream(ctx, groupJID, targets, wavPath); err != nil {
 		slog.Error("stream start failed", "chat", msg.Chat, "error", err)
 		return reply(ctx, command.Reply{Text: fmt.Sprintf("Couldn't start the group call: %v", err)})
 	}
 
 	if textMode {
+		if wasActive {
+			return reply(ctx, command.Reply{Text: "Unmuted and started speaking in the voice chat."})
+		}
 		return reply(ctx, command.Reply{Text: "Started speaking in the group call."})
+	}
+	if wasActive {
+		return reply(ctx, command.Reply{Text: "Unmuted and started streaming into the voice chat."})
 	}
 	return reply(ctx, command.Reply{Text: "Started streaming into the group call."})
 }
