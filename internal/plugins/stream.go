@@ -22,7 +22,7 @@ func init() {
 	})
 	command.Register(command.Command{
 		Name:        "end",
-		Aliases:     []string{"leave", "endcall"},
+		Aliases:     []string{"endcall"},
 		Category:    "Media & Stickers",
 		Description: "End the active voice call and leave the group voice chat (admins)",
 		Handler:     endCall,
