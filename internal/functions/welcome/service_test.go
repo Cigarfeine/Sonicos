@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"github.com/SafwanGanz/Sonicos/internal/functions/welcomecard"
-	"go.mau.fi/whatsmeow/types"
-	"go.mau.fi/whatsmeow/types/events"
+	"github.com/polymorfa/hypermeow/types"
+	"github.com/polymorfa/hypermeow/types/events"
 )
 
 func TestBuildCaption(t *testing.T) {

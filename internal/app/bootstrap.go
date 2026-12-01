@@ -16,8 +16,9 @@ import (
 	"github.com/SafwanGanz/Sonicos/internal/owner"
 	_ "github.com/SafwanGanz/Sonicos/internal/plugins"
 	"github.com/SafwanGanz/Sonicos/internal/queue"
+	"github.com/SafwanGanz/Sonicos/internal/streaming"
 	"github.com/SafwanGanz/Sonicos/internal/whatsapp"
-	"go.mau.fi/whatsmeow/store/sqlstore"
+	"github.com/polymorfa/hypermeow/store/sqlstore"
 )
 
 // App holds the fully-wired application dependencies.
@@ -91,6 +92,7 @@ func Bootstrap(ctx context.Context) (*App, error) {
 		return nil, err
 	}
 	bot.SetModerationStore(modStore)
+	streaming.SetClient(bot.CallClient())
 
 	app := &App{
 		cfg:      cfg,

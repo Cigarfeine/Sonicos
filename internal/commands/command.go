@@ -193,6 +193,7 @@ type GroupInfo struct {
 	Topic        string
 	Owner        string
 	BotJID       string
+	BotLID       string
 	Locked       bool
 	Announce     bool
 	Approval     bool

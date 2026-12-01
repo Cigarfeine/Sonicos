@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,18 +16,21 @@ import (
 	"github.com/SafwanGanz/Sonicos/internal/functions/welcome"
 	"github.com/SafwanGanz/Sonicos/internal/queue"
 	"github.com/SafwanGanz/Sonicos/internal/workers"
-	"go.mau.fi/whatsmeow"
-	"go.mau.fi/whatsmeow/proto/waE2E"
-	"go.mau.fi/whatsmeow/store/sqlstore"
-	"go.mau.fi/whatsmeow/types"
-	"go.mau.fi/whatsmeow/types/events"
-	waLog "go.mau.fi/whatsmeow/util/log"
+	"github.com/polymorfa/hypermeow"
+	"github.com/polymorfa/hypermeow/proto/waE2E"
+	"github.com/polymorfa/hypermeow/store/sqlstore"
+	"github.com/polymorfa/hypermeow/types"
+	"github.com/polymorfa/hypermeow/types/events"
+	waLog "github.com/polymorfa/hypermeow/util/log"
+	"github.com/purpshell/meowcaller"
+	"github.com/rs/zerolog"
 )
 
 const incomingSkewTolerance = 2 * time.Second
 
 type Bot struct {
 	client     *whatsmeow.Client
+	callClient *meowcaller.Client
 	processor  *command.Processor
 	sender     *dispatcher.Sender
 	moderation command.ModerationStore
@@ -66,11 +70,22 @@ type Bot struct {
 	welcomeService *welcome.Service
 }
 
+// CallClient returns the meowcaller engine used for group audio streaming.
+func (b *Bot) CallClient() *meowcaller.Client { return b.callClient }
+
 func (b *Bot) SetModerationStore(store command.ModerationStore) {
 	b.moderation = store
 	if settingsStore, ok := store.(welcome.SettingsStore); ok {
 		b.welcomeService = welcome.NewService(b.client, settingsStore, b.logger)
 	}
+}
+
+func whatsmeowCallLogger(logger *slog.Logger) zerolog.Logger {
+	zl := zerolog.New(os.Stdout).With().Timestamp().Logger()
+	if logger != nil {
+		zl = zl.Level(zerolog.InfoLevel)
+	}
+	return zl
 }
 
 func (b *Bot) SetMessageQueue(q *queue.Queue) {
@@ -257,6 +272,19 @@ func NewBot(store *sqlstore.Container, processor *command.Processor, workers, qu
 	client.EnableAutoReconnect = true
 	client.InitialAutoReconnect = true
 
+	// Diagnostic: log every call-related event the client receives so we can see
+	// what a group voice chat actually emits.
+	client.AddEventHandler(func(evt any) {
+		name := fmt.Sprintf("%T", evt)
+		if strings.Contains(name, "Call") {
+			slog.Info("raw call event", "type", name)
+		}
+	})
+
+	// meowcaller must wrap the client before it connects so call event handlers
+	// are installed before the receive loop starts.
+	callClient := meowcaller.NewClient(client, meowcaller.WithLogger(whatsmeowCallLogger(logger)))
+
 	now := time.Now().UTC()
 	sendFn := func(ctx context.Context, chat types.JID, msg *waE2E.Message) (*whatsmeow.SendResponse, error) {
 		resp, err := client.SendMessage(ctx, chat, msg)
@@ -267,6 +295,7 @@ func NewBot(store *sqlstore.Container, processor *command.Processor, workers, qu
 	}
 	bot := &Bot{
 		client:              client,
+		callClient:          callClient,
 		processor:           processor,
 		sender:              dispatcher.New(sendFn, StripQuotedContext, dispatcher.DefaultFallbackTimeout),
 		groups:              newGroupServiceCache(client),

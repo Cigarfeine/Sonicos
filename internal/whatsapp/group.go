@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/SafwanGanz/Sonicos/internal/commands"
-	"go.mau.fi/whatsmeow"
-	"go.mau.fi/whatsmeow/types"
+	"github.com/polymorfa/hypermeow"
+	"github.com/polymorfa/hypermeow/types"
 )
 
 const (
@@ -59,12 +59,19 @@ func convertGroupInfo(client *whatsmeow.Client, info *types.GroupInfo) command.G
 	if client != nil && client.Store != nil && client.Store.ID != nil {
 		botJID = client.Store.ID.ToNonAD().String()
 	}
+	var botLID string
+	if client != nil && client.Store != nil {
+		if lid := client.Store.GetLID(); !lid.IsEmpty() {
+			botLID = lid.ToNonAD().String()
+		}
+	}
 	return command.GroupInfo{
 		JID:          info.JID.String(),
 		Name:         info.Name,
 		Topic:        info.Topic,
 		Owner:        info.OwnerJID.String(),
 		BotJID:       botJID,
+		BotLID:       botLID,
 		Locked:       info.IsLocked,
 		Announce:     info.IsAnnounce,
 		Approval:     info.IsJoinApprovalRequired,

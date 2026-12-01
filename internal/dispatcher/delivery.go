@@ -1,6 +1,6 @@
 package dispatcher
 
-import "go.mau.fi/whatsmeow"
+import "github.com/polymorfa/hypermeow"
 
 // State is the delivery outcome of a dispatched send.
 type State string
