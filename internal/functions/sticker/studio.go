@@ -565,6 +565,7 @@ func (c *Converter) MeasureLoudness(ctx context.Context, audioData []byte) (mean
 	if len(audioData) == 0 {
 		return -91, -91, errors.New("audio data is empty")
 	}
+
 	inPath, cleanup, err := writeInput(audioData, ".ogg")
 	if err != nil {
 		return 0, 0, err

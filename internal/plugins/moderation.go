@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/SafwanGanz/Sonicos/internal/commands"
 )
@@ -137,7 +138,7 @@ func watchBannedStickers(ctx context.Context, msg command.Message, reply command
 
 	userID := jidUser(msg.Sender)
 	isAdmin := isParticipantAdmin(info, msg.Sender)
-	botIsAdmin := info.BotJID != "" && isParticipantAdmin(info, info.BotJID)
+	botIsAdmin := isBotAdmin(info)
 
 	if shields.AntiLoud {
 		if triggered, err := checkAntiLoud(ctx, msg, shields, userID, isAdmin, botIsAdmin, reply); err != nil || triggered {
@@ -217,7 +218,7 @@ func handleBlacklistedStickerMatch(ctx context.Context, msg command.Message, ent
 	}
 
 	userID := jidUser(msg.Sender)
-	botIsAdmin := info.BotJID != "" && isParticipantAdmin(info, info.BotJID)
+	botIsAdmin := isBotAdmin(info)
 	reasonSuffix := ""
 	if strings.TrimSpace(entry.Reason) != "" {
 		reasonSuffix = fmt.Sprintf(" Reason: %s.", strings.TrimSpace(entry.Reason))
@@ -285,17 +286,19 @@ func checkAntiLoud(
 	reply command.ReplyFunc,
 ) (bool, error) {
 	src := msg.StickerAudioSource
-	if src == nil && msg.Sticker == nil && msg.MediaSource != nil && msg.Text == "" {
+	if src == nil && msg.Sticker == nil && msg.MediaSource != nil {
 		src = msg.MediaSource
 	}
 	if src == nil {
 		return false, nil
 	}
-	att, err := src.Download(ctx)
+	loudCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	att, err := src.Download(loudCtx)
 	if err != nil || att.Kind != command.MediaAudio {
 		return false, nil
 	}
-	meanDB, maxDB, err := stickerConverter.MeasureLoudness(ctx, att.Data)
+	meanDB, maxDB, err := stickerConverter.MeasureLoudness(loudCtx, att.Data)
 	if err != nil {
 		slog.Debug("measure loudness skipped", "chat", msg.Chat, "error", err)
 		return false, nil

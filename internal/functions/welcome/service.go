@@ -131,6 +131,17 @@ func (s *Service) welcomeMember(ctx context.Context, groupJID types.JID, joinJID
 	}
 }
 
+func (s *Service) sendWelcomeText(ctx context.Context, chatJID types.JID, text, mentionJID string) error {
+	msg := &waE2E.ExtendedTextMessage{
+		Text: proto.String(text),
+	}
+	if mentionJID != "" {
+		msg.ContextInfo = &waE2E.ContextInfo{MentionedJID: []string{mentionJID}}
+	}
+	_, err := s.client.SendMessage(ctx, chatJID, &waE2E.Message{ExtendedTextMessage: msg})
+	return err
+}
+
 func buildCaption(memberName string) string {
 	return fmt.Sprintf("@%s\n\nWelcome to the group! Glad to have you here.\n\nPlease take a moment to read the group description for important information and group guidelines.", memberName)
 }

@@ -182,6 +182,7 @@ const (
 
 type GroupParticipant struct {
 	JID          string
+	LID          string
 	PhoneNumber  string
 	IsAdmin      bool
 	IsSuperAdmin bool

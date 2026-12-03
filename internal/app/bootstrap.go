@@ -29,9 +29,9 @@ type App struct {
 	registry *command.Registry
 	db       *sql.DB
 	store    *sqlstore.Container
-	queue    *queue.Queue
-	modStore *moderation.SQLStore
-	bot      *whatsapp.Bot
+	queue     *queue.Queue
+	modStore  *moderation.SQLStore
+	bot       *whatsapp.Bot
 	server   *http.Server
 }
 
@@ -73,9 +73,7 @@ func Bootstrap(ctx context.Context) (*App, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	if cfg.DatabaseDriver == "pgx" {
-		bot.EnableFastStore(ctx, db)
-	}
+	bot.EnableFastStore(ctx, db)
 
 	q, err := queue.New(ctx, db, cfg.DatabaseDriver, logger)
 	if err != nil {
