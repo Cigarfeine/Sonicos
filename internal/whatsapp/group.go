@@ -8,12 +8,13 @@ import (
 	"time"
 
 	"github.com/SafwanGanz/Sonicos/internal/commands"
-	"go.mau.fi/whatsmeow"
-	"go.mau.fi/whatsmeow/types"
+	"github.com/polymorfa/hypermeow"
+	"github.com/polymorfa/hypermeow/types"
 )
 
 const (
-	groupInfoCacheTTL        = 30 * time.Second
+	groupInfoCacheTTL        = 5 * time.Minute
+	joinedGroupsCacheTTL     = 60 * time.Second
 	groupInfoCacheMaxEntries = 500
 )
 
@@ -23,9 +24,11 @@ type cachedGroupInfo struct {
 }
 
 type groupService struct {
-	client *whatsmeow.Client
-	mu     sync.RWMutex
-	cache  map[string]cachedGroupInfo
+	client          *whatsmeow.Client
+	mu              sync.RWMutex
+	cache           map[string]cachedGroupInfo
+	joined          []*types.GroupInfo
+	joinedExpiresAt time.Time
 }
 
 func newGroupService(client *whatsmeow.Client) command.GroupService {
@@ -50,6 +53,7 @@ func convertGroupInfo(client *whatsmeow.Client, info *types.GroupInfo) command.G
 	for _, p := range info.Participants {
 		participants = append(participants, command.GroupParticipant{
 			JID:          p.JID.String(),
+			LID:          p.LID.String(),
 			PhoneNumber:  p.PhoneNumber.String(),
 			IsAdmin:      p.IsAdmin || p.IsSuperAdmin,
 			IsSuperAdmin: p.IsSuperAdmin,
@@ -59,12 +63,19 @@ func convertGroupInfo(client *whatsmeow.Client, info *types.GroupInfo) command.G
 	if client != nil && client.Store != nil && client.Store.ID != nil {
 		botJID = client.Store.ID.ToNonAD().String()
 	}
+	var botLID string
+	if client != nil && client.Store != nil {
+		if lid := client.Store.GetLID(); !lid.IsEmpty() {
+			botLID = lid.ToNonAD().String()
+		}
+	}
 	return command.GroupInfo{
 		JID:          info.JID.String(),
 		Name:         info.Name,
 		Topic:        info.Topic,
 		Owner:        info.OwnerJID.String(),
 		BotJID:       botJID,
+		BotLID:       botLID,
 		Locked:       info.IsLocked,
 		Announce:     info.IsAnnounce,
 		Approval:     info.IsJoinApprovalRequired,
@@ -80,7 +91,35 @@ func (g *groupService) Invalidate(groupJID string) {
 	}
 	g.mu.Lock()
 	delete(g.cache, groupJID)
+	g.joinedExpiresAt = time.Time{}
 	g.mu.Unlock()
+}
+
+func (g *groupService) GetJoinedGroups(ctx context.Context) ([]*types.GroupInfo, error) {
+	if g == nil || g.client == nil {
+		return nil, fmt.Errorf("WhatsApp client unavailable")
+	}
+	now := time.Now()
+	g.mu.RLock()
+	if len(g.joined) > 0 && now.Before(g.joinedExpiresAt) {
+		out := append([]*types.GroupInfo(nil), g.joined...)
+		g.mu.RUnlock()
+		return out, nil
+	}
+	g.mu.RUnlock()
+
+	joined, err := g.client.GetJoinedGroups(ctx)
+	if err != nil {
+		return nil, err
+	}
+	g.mu.Lock()
+	g.joined = joined
+	g.joinedExpiresAt = time.Now().Add(joinedGroupsCacheTTL)
+	g.mu.Unlock()
+	for _, info := range joined {
+		g.Prime(info)
+	}
+	return joined, nil
 }
 
 func (g *groupService) Prime(info *types.GroupInfo) {

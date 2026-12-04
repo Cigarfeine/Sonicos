@@ -43,7 +43,6 @@ func instagramHandler(ctx context.Context, message command.Message, args []strin
 	results, err := dl.Extract(ctx, rawURL)
 	if err != nil {
 		slog.Warn("instagram direct API failed, trying yt-dlp", "url", rawURL, "error", err)
-
 		return downloadInstagramWithYTDLP(ctx, rawURL, reply)
 	}
 
@@ -57,37 +56,39 @@ func instagramHandler(ctx context.Context, message command.Message, args []strin
 			continue
 		}
 
-		data, mimeType, err := downloadMedia(ctx, dl, result.URL)
-		if err != nil {
-			slog.Error("download media failed", "url", result.URL, "error", err)
+		mf, derr := downloadMedia(ctx, dl, result.URL)
+		if derr != nil {
+			slog.Warn("instagram direct media download failed, trying yt-dlp", "url", result.URL, "error", derr)
 			continue
 		}
-
-		caption := fmt.Sprintf("%s\n📥 Instagram via Sonicos", result.Title)
-
-		switch result.MediaType {
-		case downloader.MediaTypeVideo:
-			return reply(ctx, command.Reply{
-				Video: &command.VideoReply{
-					Data:    data,
-					Caption: caption,
-					Seconds: uint32(result.Duration),
-					Width:   getWidth(result.Metadata),
-					Height:  getHeight(result.Metadata),
-				},
-			})
-		case downloader.MediaTypeImage:
-			return reply(ctx, command.Reply{
-				Image: &command.ImageReply{
-					Data:     data,
-					MIMEType: mimeType,
-					Caption:  caption,
-				},
-			})
-		}
+		return replyInstagramMedia(ctx, mf, result.Title, reply)
 	}
 
-	return reply(ctx, command.Reply{Text: "No media found"})
+	// Direct API returned no usable media (stale/empty) — fall back to yt-dlp.
+	slog.Warn("instagram direct API returned no usable media, trying yt-dlp", "url", rawURL)
+	return downloadInstagramWithYTDLP(ctx, rawURL, reply)
+}
+
+func replyInstagramMedia(ctx context.Context, mf *mediaFile, title string, reply command.ReplyFunc) error {
+	caption := fmt.Sprintf("%s\n📥 Instagram via Sonicos", title)
+	if mf.Info.HasVideo {
+		return reply(ctx, command.Reply{
+			Video: &command.VideoReply{
+				Data:    mf.Data,
+				Caption: caption,
+				Seconds: uint32(mf.Info.Duration + 0.5),
+				Width:   uint32(mf.Info.Width),
+				Height:  uint32(mf.Info.Height),
+			},
+		})
+	}
+	return reply(ctx, command.Reply{
+		Image: &command.ImageReply{
+			Data:     mf.Data,
+			MIMEType: mf.MimeType,
+			Caption:  caption,
+		},
+	})
 }
 
 func downloadInstagramWithYTDLP(ctx context.Context, url string, reply command.ReplyFunc) error {
@@ -109,8 +110,9 @@ func downloadInstagramWithYTDLP(ctx context.Context, url string, reply command.R
 		"--no-warnings",
 		"--ignore-errors",
 		"--no-simulate",
-		url,
 	}
+	ytArgs = append(ytArgs, potProviderArgs()...)
+	ytArgs = append(ytArgs, url)
 
 	dlCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
@@ -125,55 +127,14 @@ func downloadInstagramWithYTDLP(ctx context.Context, url string, reply command.R
 		return reply(ctx, command.Reply{Text: fmt.Sprintf("Download failed: %s", errMsg)})
 	}
 
-	files, err := os.ReadDir(tmpDir)
-	if err != nil {
-		return reply(ctx, command.Reply{Text: fmt.Sprintf("Failed to read downloaded file: %v", err)})
+	path, ferr := firstFile(tmpDir)
+	if ferr != nil {
+		return reply(ctx, command.Reply{Text: ferr.Error()})
 	}
 
-	var downloadedFile string
-	for _, f := range files {
-		if !f.IsDir() {
-			downloadedFile = filepath.Join(tmpDir, f.Name())
-			break
-		}
+	mf, ferr := finalizeMedia(ctx, path, "video/mp4")
+	if ferr != nil {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Processing failed: %v", ferr)})
 	}
-
-	if downloadedFile == "" {
-		return reply(ctx, command.Reply{Text: "No file downloaded"})
-	}
-
-	info, err := os.Stat(downloadedFile)
-	if err != nil {
-		return reply(ctx, command.Reply{Text: fmt.Sprintf("Failed to stat downloaded file: %v", err)})
-	}
-
-	if info.Size() > maxFileSize {
-		return reply(ctx, command.Reply{Text: fmt.Sprintf("File too large (%s)", formatSize(info.Size()))})
-	}
-
-	data, err := os.ReadFile(downloadedFile)
-	if err != nil {
-		return reply(ctx, command.Reply{Text: fmt.Sprintf("Failed to read downloaded file: %v", err)})
-	}
-
-	ext := strings.ToLower(filepath.Ext(downloadedFile))
-	if ext == ".mp4" || ext == ".mov" || ext == ".webm" {
-		return reply(ctx, command.Reply{
-			Video: &command.VideoReply{
-				Data:    data,
-				Caption: "Instagram via Sonicos",
-				Seconds: 0,
-				Width:   0,
-				Height:  0,
-			},
-		})
-	}
-
-	return reply(ctx, command.Reply{
-		Image: &command.ImageReply{
-			Data:     data,
-			MIMEType: "image/jpeg",
-			Caption:  "Instagram via Sonicos",
-		},
-	})
+	return replyInstagramMedia(ctx, mf, "Instagram", reply)
 }

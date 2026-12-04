@@ -380,7 +380,9 @@ func (c *Converter) StickerToMP4(ctx context.Context, webpData, audioData []byte
 			"-fflags", "+genpts", "-i", audioPath,
 			"-map", "0:v:0", "-map", "1:a:0",
 			"-t", targetArg,
-			"-c:v", "copy",
+			"-vf", stickerVideoFilter,
+			"-c:v", "libx264", "-profile:v", "baseline", "-level", "3.1", "-pix_fmt", "yuv420p",
+			"-preset", "veryfast", "-crf", "23",
 			"-af", "asetpts=PTS-STARTPTS,aresample=44100:async=1:first_pts=0",
 			"-c:a", "aac", "-b:a", "128k", "-ar", "44100",
 			"-movflags", "+faststart", "-shortest", outPath,
@@ -584,6 +586,7 @@ func (c *Converter) MeasureLoudness(ctx context.Context, audioData []byte) (mean
 	if len(audioData) == 0 {
 		return -91, -91, errors.New("audio data is empty")
 	}
+
 	inPath, cleanup, err := writeInput(audioData, ".ogg")
 	if err != nil {
 		return 0, 0, err

@@ -18,10 +18,10 @@ import (
 
 	"github.com/SafwanGanz/Sonicos/internal/functions/moderation"
 	"github.com/SafwanGanz/Sonicos/internal/functions/welcomecard"
-	"go.mau.fi/whatsmeow"
-	"go.mau.fi/whatsmeow/proto/waE2E"
-	"go.mau.fi/whatsmeow/types"
-	"go.mau.fi/whatsmeow/types/events"
+	"github.com/polymorfa/hypermeow"
+	"github.com/polymorfa/hypermeow/proto/waE2E"
+	"github.com/polymorfa/hypermeow/types"
+	"github.com/polymorfa/hypermeow/types/events"
 	_ "golang.org/x/image/webp"
 	"google.golang.org/protobuf/proto"
 )
@@ -129,6 +129,17 @@ func (s *Service) welcomeMember(ctx context.Context, groupJID types.JID, joinJID
 	if err := s.sendWelcomeImage(ctx, groupJID, pngData, caption, mentionJID); err != nil {
 		s.logger.Error("send welcome card", "group", groupJID.String(), "user", joinJID.String(), "error", err)
 	}
+}
+
+func (s *Service) sendWelcomeText(ctx context.Context, chatJID types.JID, text, mentionJID string) error {
+	msg := &waE2E.ExtendedTextMessage{
+		Text: proto.String(text),
+	}
+	if mentionJID != "" {
+		msg.ContextInfo = &waE2E.ContextInfo{MentionedJID: []string{mentionJID}}
+	}
+	_, err := s.client.SendMessage(ctx, chatJID, &waE2E.Message{ExtendedTextMessage: msg})
+	return err
 }
 
 func buildCaption(memberName string) string {

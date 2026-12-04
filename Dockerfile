@@ -19,11 +19,20 @@ FROM debian:bookworm-slim
 #  - python3 + edge-tts: !tts text-to-speech
 #  - yt-dlp: !mp3/!mp4/!dl media downloads
 #  - ca-certificates: outbound TLS (Supabase, WhatsApp, media sites)
+#  - Node.js 22 + bgutil-ytdlp-pot-provider: YouTube PO-token (bot-check bypass)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates ffmpeg python3 python3-pip \
+    ca-certificates ffmpeg python3 python3-pip python3-setuptools \
+    build-essential curl gnupg git \
+    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip3 install --no-cache-dir --break-system-packages edge-tts yt-dlp
+RUN pip3 install --no-cache-dir --break-system-packages edge-tts yt-dlp bgutil-ytdlp-pot-provider
+
+# bgutil PO-token provider (script mode) so yt-dlp can bypass YouTube's
+# "Sign in to confirm you're not a bot" on datacenter IPs (Railway).
+RUN git clone --single-branch --branch 2.0.2 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /opt/bgutil \
+    && cd /opt/bgutil/server && npm ci && npx tsc
 
 WORKDIR /app
 
@@ -39,6 +48,7 @@ ENV QUEUE_SIZE=512
 ENV COMMAND_TIMEOUT=60s
 ENV LOG_LEVEL=info
 ENV FFMPEG_PATH=ffmpeg
+ENV BGUTIL_POT_HOME=/opt/bgutil/server
 
 EXPOSE 8080
 

@@ -67,19 +67,30 @@ func requireGroupAdmin(ctx context.Context, msg command.Message, reply command.R
 	if !isParticipantAdmin(info, msg.Sender) {
 		return command.GroupInfo{}, false, reply(ctx, command.Reply{Text: "Only group admins can use this command."})
 	}
-	if requireBotAdmin && info.BotJID != "" && !isParticipantAdmin(info, info.BotJID) {
+	if requireBotAdmin && (info.BotJID != "" || info.BotLID != "") && !isBotAdmin(info) {
 		return command.GroupInfo{}, false, reply(ctx, command.Reply{Text: "I need to be a group admin to do that."})
 	}
 	return info, true, nil
 }
 
+func isBotAdmin(info command.GroupInfo) bool {
+	if info.BotJID != "" && isParticipantAdmin(info, info.BotJID) {
+		return true
+	}
+	if info.BotLID != "" && isParticipantAdmin(info, info.BotLID) {
+		return true
+	}
+	return false
+}
 func isParticipantAdmin(info command.GroupInfo, jid string) bool {
 	user := jidUser(jid)
 	if user == "" {
 		return false
 	}
 	for _, p := range info.Participants {
-		if jidUser(p.JID) == user || (p.PhoneNumber != "" && jidUser(p.PhoneNumber) == user) {
+		if jidUser(p.JID) == user ||
+			(p.LID != "" && jidUser(p.LID) == user) ||
+			(p.PhoneNumber != "" && jidUser(p.PhoneNumber) == user) {
 			return p.IsAdmin || p.IsSuperAdmin
 		}
 	}

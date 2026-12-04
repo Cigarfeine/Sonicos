@@ -7,8 +7,8 @@ import (
 	"strings"
 
 	"github.com/SafwanGanz/Sonicos/internal/commands"
-	"go.mau.fi/whatsmeow"
-	"go.mau.fi/whatsmeow/proto/waE2E"
+	"github.com/polymorfa/hypermeow"
+	"github.com/polymorfa/hypermeow/proto/waE2E"
 	"google.golang.org/protobuf/proto"
 )
 
