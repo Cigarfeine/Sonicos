@@ -257,7 +257,34 @@ func (c *Converter) StickerToMP4(ctx context.Context, webpData, audioData []byte
 	}
 	defer outCleanup()
 
-	const stickerVideoFilter = "format=rgba,premultiply=inplace=1,scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black,format=yuv420p"
+	const stickerVideoFilter = "scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black,format=yuv420p"
+
+	encodeFromPNG := func(pngPath string, durArg string, audioPath string, hasAudio bool) error {
+		if hasAudio && audioPath != "" {
+			args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+				"-loop", "1", "-framerate", "15", "-t", durArg, "-i", pngPath,
+				"-fflags", "+genpts", "-i", audioPath,
+				"-map", "0:v:0", "-map", "1:a:0",
+				"-t", durArg,
+				"-vf", stickerVideoFilter,
+				"-af", "asetpts=PTS-STARTPTS,aresample=44100:async=1:first_pts=0",
+				"-c:v", "libx264", "-profile:v", "baseline", "-level", "3.1", "-pix_fmt", "yuv420p",
+				"-preset", "veryfast", "-crf", "23", "-tune", "stillimage",
+				"-c:a", "aac", "-b:a", "128k", "-ar", "44100",
+				"-movflags", "+faststart", "-shortest", outPath,
+			}
+			return c.run(ctx, args...)
+		}
+		args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+			"-loop", "1", "-framerate", "15", "-t", durArg, "-i", pngPath,
+			"-vf", stickerVideoFilter,
+			"-c:v", "libx264", "-profile:v", "baseline", "-level", "3.1", "-pix_fmt", "yuv420p",
+			"-preset", "veryfast", "-crf", "23", "-tune", "stillimage",
+			"-an",
+			"-movflags", "+faststart", outPath,
+		}
+		return c.run(ctx, args...)
+	}
 
 	switch {
 	case !isAnimated && !hasAudio:
@@ -270,15 +297,7 @@ func (c *Converter) StickerToMP4(ctx context.Context, webpData, audioData []byte
 		if err := c.run(ctx, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", webpPath, "-frames:v", "1", "-f", "image2", pngPath); err != nil {
 			return command.VideoReply{}, fmt.Errorf("decode static sticker frame: %w", err)
 		}
-		if err := c.run(ctx,
-			"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-			"-loop", "1", "-framerate", "15", "-t", fmt.Sprint(MaxVideoNoteSeconds), "-i", pngPath,
-			"-vf", stickerVideoFilter,
-			"-c:v", "libx264", "-profile:v", "baseline", "-level", "3.1", "-pix_fmt", "yuv420p",
-			"-preset", "veryfast", "-crf", "23", "-tune", "stillimage",
-			"-an",
-			"-movflags", "+faststart", outPath,
-		); err != nil {
+		if err := encodeFromPNG(pngPath, fmt.Sprint(MaxVideoNoteSeconds), "", false); err != nil {
 			return command.VideoReply{}, fmt.Errorf("encode static sticker to mp4: %w", err)
 		}
 
@@ -305,36 +324,36 @@ func (c *Converter) StickerToMP4(ctx context.Context, webpData, audioData []byte
 		if err := c.run(ctx, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", webpPath, "-frames:v", "1", "-f", "image2", pngPath); err != nil {
 			return command.VideoReply{}, fmt.Errorf("decode static sticker frame: %w", err)
 		}
-		if err := c.run(ctx,
-			"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-			"-loop", "1", "-framerate", "15", "-t", durArg, "-i", pngPath,
-			"-fflags", "+genpts", "-i", audioPath,
-			"-map", "0:v:0", "-map", "1:a:0",
-			"-t", durArg,
-			"-vf", stickerVideoFilter,
-			"-af", "asetpts=PTS-STARTPTS,aresample=44100:async=1:first_pts=0",
-			"-c:v", "libx264", "-profile:v", "baseline", "-level", "3.1", "-pix_fmt", "yuv420p",
-			"-preset", "veryfast", "-crf", "23", "-tune", "stillimage",
-			"-c:a", "aac", "-b:a", "128k", "-ar", "44100",
-			"-movflags", "+faststart", "-shortest", outPath,
-		); err != nil {
+		if err := encodeFromPNG(pngPath, durArg, audioPath, true); err != nil {
 			return command.VideoReply{}, fmt.Errorf("encode static sound sticker to mp4: %w", err)
 		}
 
 	case isAnimated && !hasAudio:
+		durArg := fmt.Sprint(MaxVideoNoteSeconds)
 		if err := c.run(ctx,
 			"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
 			"-i", webpPath,
-			"-t", fmt.Sprint(MaxVideoNoteSeconds),
+			"-t", durArg,
 			"-vf", stickerVideoFilter,
 			"-c:v", "libx264", "-profile:v", "baseline", "-level", "3.1", "-pix_fmt", "yuv420p",
 			"-preset", "veryfast", "-crf", "23", "-an",
 			"-movflags", "+faststart", outPath,
 		); err != nil {
-			return command.VideoReply{}, fmt.Errorf("encode animated sticker to mp4: %w", err)
+			pngPath, pngCleanup, err2 := tempPath(".png")
+			if err2 != nil {
+				return command.VideoReply{}, fmt.Errorf("encode animated sticker to mp4: %w", err)
+			}
+			defer pngCleanup()
+			if err := c.run(ctx, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", webpPath, "-frames:v", "1", "-f", "image2", pngPath); err != nil {
+				return command.VideoReply{}, fmt.Errorf("encode animated sticker to mp4: %w", err)
+			}
+			if err := encodeFromPNG(pngPath, durArg, "", false); err != nil {
+				return command.VideoReply{}, fmt.Errorf("encode animated sticker to mp4 (fallback): %w", err)
+			}
 		}
 
 	default:
+		durArg := fmt.Sprint(MaxVideoNoteSeconds)
 		midPath, midCleanup, err := tempPath(".mp4")
 		if err != nil {
 			return command.VideoReply{}, err
@@ -344,13 +363,57 @@ func (c *Converter) StickerToMP4(ctx context.Context, webpData, audioData []byte
 		if err := c.run(ctx,
 			"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
 			"-i", webpPath,
-			"-t", fmt.Sprint(MaxVideoNoteSeconds),
+			"-t", durArg,
 			"-vf", stickerVideoFilter,
 			"-c:v", "libx264", "-profile:v", "baseline", "-level", "3.1", "-pix_fmt", "yuv420p",
 			"-preset", "veryfast", "-crf", "23", "-an",
 			"-movflags", "+faststart", midPath,
 		); err != nil {
-			return command.VideoReply{}, fmt.Errorf("decode animated sticker to mp4: %w", err)
+			pngPath, pngCleanup, err2 := tempPath(".png")
+			if err2 != nil {
+				return command.VideoReply{}, fmt.Errorf("decode animated sticker to mp4: %w", err)
+			}
+			defer pngCleanup()
+			if err := c.run(ctx, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", webpPath, "-frames:v", "1", "-f", "image2", pngPath); err != nil {
+				return command.VideoReply{}, fmt.Errorf("decode animated sticker to mp4: %w", err)
+			}
+			if err := encodeFromPNG(pngPath, durArg, "", false); err != nil {
+				return command.VideoReply{}, fmt.Errorf("decode animated sticker to mp4 (fallback): %w", err)
+			}
+			if hasAudio {
+				audioPath, audioCleanup, err := writeInput(audioData, ".ogg")
+				if err != nil {
+					return command.VideoReply{}, err
+				}
+				defer audioCleanup()
+
+				audioInfo, _ := c.probeMedia(ctx, audioPath)
+				targetArg := fmt.Sprint(MaxVideoNoteSeconds)
+				if audioInfo.durationSec > 0 {
+					targetDur := max(audioInfo.durationSec, 1)
+					targetDur = clampDuration(targetDur, 1, float64(MaxVideoNoteSeconds))
+					targetArg = fmt.Sprintf("%.2f", targetDur)
+				}
+
+				if err := c.run(ctx,
+					"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+					"-i", outPath,
+					"-fflags", "+genpts", "-i", audioPath,
+					"-map", "0:v:0", "-map", "1:a:0",
+					"-t", targetArg,
+					"-c:v", "copy",
+					"-af", "asetpts=PTS-STARTPTS,aresample=44100:async=1:first_pts=0",
+					"-c:a", "aac", "-b:a", "128k", "-ar", "44100",
+					"-movflags", "+faststart", "-shortest", outPath,
+				); err != nil {
+					return command.VideoReply{}, fmt.Errorf("mux animated sound sticker to mp4: %w", err)
+				}
+			}
+			break
+		}
+
+		if !hasAudio {
+			break
 		}
 
 		audioPath, audioCleanup, err := writeInput(audioData, ".ogg")
@@ -380,7 +443,6 @@ func (c *Converter) StickerToMP4(ctx context.Context, webpData, audioData []byte
 			"-fflags", "+genpts", "-i", audioPath,
 			"-map", "0:v:0", "-map", "1:a:0",
 			"-t", targetArg,
-			"-vf", stickerVideoFilter,
 			"-c:v", "libx264", "-profile:v", "baseline", "-level", "3.1", "-pix_fmt", "yuv420p",
 			"-preset", "veryfast", "-crf", "23",
 			"-af", "asetpts=PTS-STARTPTS,aresample=44100:async=1:first_pts=0",
@@ -393,9 +455,6 @@ func (c *Converter) StickerToMP4(ctx context.Context, webpData, audioData []byte
 	}
 
 	data, err := os.ReadFile(outPath)
-	if err != nil {
-		return command.VideoReply{}, fmt.Errorf("read converted mp4: %w", err)
-	}
 	if len(data) > MaxVideoNoteBytes {
 		return command.VideoReply{}, fmt.Errorf("converted video exceeds %d MiB limit", MaxVideoNoteBytes>>20)
 	}
