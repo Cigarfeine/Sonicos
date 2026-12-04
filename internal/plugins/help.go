@@ -1,14 +1,14 @@
 package plugins
 
-import (
-	"context"
-	"fmt"
-	"os"
-	"sort"
-	"strings"
+	import (
+		"context"
+		"fmt"
+		"os"
+		"sort"
+		"strings"
 
-	command "github.com/SafwanGanz/Sonicos/internal/commands"
-)
+		command "github.com/SafwanGanz/Sonicos/internal/commands"
+	)
 
 func init() {
 	command.Register(command.Command{
@@ -190,5 +190,14 @@ func help(ctx context.Context, _ command.Message, _ []string, reply command.Repl
 	out.WriteString("SONICOS / WHATSAPP BOT\n\n")
 	out.WriteString("TIP: Reply to media when required.\n")
 	out.WriteString("NOTE: Admin commands require appropriate permissions.")
+
+	imgData, imgErr := os.ReadFile("assets/menu.jpg")
+	if imgErr == nil && len(imgData) > 0 {
+		return reply(ctx, command.Reply{Image: &command.ImageReply{
+			Data:     imgData,
+			MIMEType: "image/jpeg",
+			Caption:  out.String(),
+		}})
+	}
 	return reply(ctx, command.Reply{Text: out.String()})
 }
