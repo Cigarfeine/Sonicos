@@ -244,9 +244,6 @@ func (c *Converter) StickerToMP4(ctx context.Context, webpData, audioData []byte
 
 	isAnimated := CountWebpAnimFrames(webpData) > 1
 	hasAudio := len(audioData) > 0
-	if !isAnimated && !hasAudio {
-		return command.VideoReply{}, ErrStaticSilentSticker
-	}
 
 	webpPath, webpCleanup, err := writeInput(webpData, ".webp")
 	if err != nil {
@@ -263,6 +260,28 @@ func (c *Converter) StickerToMP4(ctx context.Context, webpData, audioData []byte
 	const stickerVideoFilter = "format=rgba,premultiply=inplace=1,scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black,format=yuv420p"
 
 	switch {
+	case !isAnimated && !hasAudio:
+		pngPath, pngCleanup, err := tempPath(".png")
+		if err != nil {
+			return command.VideoReply{}, err
+		}
+		defer pngCleanup()
+
+		if err := c.run(ctx, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", webpPath, "-frames:v", "1", "-f", "image2", pngPath); err != nil {
+			return command.VideoReply{}, fmt.Errorf("decode static sticker frame: %w", err)
+		}
+		if err := c.run(ctx,
+			"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+			"-loop", "1", "-framerate", "15", "-t", fmt.Sprint(MaxVideoNoteSeconds), "-i", pngPath,
+			"-vf", stickerVideoFilter,
+			"-c:v", "libx264", "-profile:v", "baseline", "-level", "3.1", "-pix_fmt", "yuv420p",
+			"-preset", "veryfast", "-crf", "23", "-tune", "stillimage",
+			"-an",
+			"-movflags", "+faststart", outPath,
+		); err != nil {
+			return command.VideoReply{}, fmt.Errorf("encode static sticker to mp4: %w", err)
+		}
+
 	case !isAnimated && hasAudio:
 		audioPath, audioCleanup, err := writeInput(audioData, ".ogg")
 		if err != nil {
