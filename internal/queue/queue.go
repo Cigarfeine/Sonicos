@@ -37,6 +37,11 @@ func New(ctx context.Context, db *sql.DB, driver string, logger *slog.Logger) (*
 }
 
 func (q *Queue) createTable(ctx context.Context) error {
+	// PostgreSQL has no BLOB type; use bytea there and blob for SQLite.
+	payloadType := "BLOB"
+	if q.driver == "pgx" {
+		payloadType = "bytea"
+	}
 	ddl := fmt.Sprintf(`
 CREATE TABLE IF NOT EXISTS %s (
 	chat_jid     TEXT    NOT NULL,
@@ -45,7 +50,7 @@ CREATE TABLE IF NOT EXISTS %s (
 	is_from_me   INTEGER NOT NULL DEFAULT 0,
 	is_group     INTEGER NOT NULL DEFAULT 0,
 	timestamp_ms BIGINT  NOT NULL,
-	payload      BLOB    NOT NULL,
+	payload      %s    NOT NULL,
 	status       TEXT    NOT NULL DEFAULT 'pending',
 	attempts     INTEGER NOT NULL DEFAULT 0,
 	max_attempts INTEGER NOT NULL DEFAULT %d,
@@ -58,7 +63,7 @@ CREATE TABLE IF NOT EXISTS %s (
 );
 CREATE INDEX IF NOT EXISTS idx_%s_dispatch ON %s (status, available_at);
 CREATE INDEX IF NOT EXISTS idx_%s_locked ON %s (status, locked_at);`,
-		tableName, DefaultMaxAttempts,
+		tableName, payloadType, DefaultMaxAttempts,
 		tableName, tableName,
 		tableName, tableName)
 	_, err := q.db.ExecContext(ctx, ddl)

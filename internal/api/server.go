@@ -22,7 +22,7 @@ import (
 	"github.com/SafwanGanz/Sonicos/internal/commands"
 	"github.com/SafwanGanz/Sonicos/internal/observability/audit"
 	"github.com/SafwanGanz/Sonicos/internal/whatsapp"
-	"go.mau.fi/whatsmeow/types"
+	"github.com/polymorfa/hypermeow/types"
 	"rsc.io/qr"
 )
 

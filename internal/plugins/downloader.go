@@ -53,17 +53,20 @@ func downloadHandler(ctx context.Context, message command.Message, args []string
 		return reply(ctx, command.Reply{Text: "No media found"})
 	}
 
+	var lastErr error
 	for _, result := range results {
 		if result.URL == "" {
 			continue
 		}
 		if result.Filesize > maxFileSize && result.MediaType == downloader.MediaTypeVideo {
+			lastErr = fmt.Errorf("%s is too large", result.Title)
 			continue
 		}
 
-		data, mimeType, err := downloadMedia(ctx, dl, result.URL)
+		mf, err := downloadMedia(ctx, dl, result.URL)
 		if err != nil {
 			slog.Error("download media failed", "url", result.URL, "error", err)
+			lastErr = err
 			continue
 		}
 
@@ -73,30 +76,34 @@ func downloadHandler(ctx context.Context, message command.Message, args []string
 		case downloader.MediaTypeVideo:
 			return reply(ctx, command.Reply{
 				Video: &command.VideoReply{
-					Data:    data,
+					Data:    mf.Data,
 					Caption: caption,
-					Seconds: uint32(result.Duration),
-					Width:   getWidth(result.Metadata),
-					Height:  getHeight(result.Metadata),
+					Seconds: uint32(mf.Info.Duration + 0.5),
+					Width:   uint32(mf.Info.Width),
+					Height:  uint32(mf.Info.Height),
 				},
 			})
 		case downloader.MediaTypeAudio:
 			return reply(ctx, command.Reply{
 				Audio: &command.AudioReply{
-					Data:     data,
-					MIMEType: mimeType,
+					Data:     mf.Data,
+					MIMEType: mf.MimeType,
+					Seconds:  uint32(mf.Info.Duration + 0.5),
 				},
 			})
 		case downloader.MediaTypeImage:
 			return reply(ctx, command.Reply{
 				Image: &command.ImageReply{
-					Data:     data,
-					MIMEType: mimeType,
+					Data:     mf.Data,
+					MIMEType: mf.MimeType,
 					Caption:  caption,
 				},
 			})
 		}
 	}
 
+	if lastErr != nil {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Download failed: %v", lastErr)})
+	}
 	return reply(ctx, command.Reply{Text: "No suitable media found (files may be too large)"})
 }

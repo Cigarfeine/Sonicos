@@ -264,7 +264,7 @@ func (c *Converter) encodeOpusWithWaveform(ctx context.Context, inputPath string
 		"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
 		"-fflags", "+genpts",
 		"-i", inputPath,
-		"-map", mapSpec, "-map_metadata", "-1", "-map_chapters", "-1", "-vn",
+		"-map", mapSpec, "-map_metadata", "-1", "-map_chapters", "-1",
 		"-af", "asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0",
 		"-t", fmt.Sprint(maxSeconds),
 		"-ac", "2", "-ar", "48000", "-c:a", "libopus", "-b:a", "48k",

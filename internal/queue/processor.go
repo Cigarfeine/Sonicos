@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"go.mau.fi/whatsmeow/types/events"
+	"github.com/polymorfa/hypermeow/types/events"
 )
 
 // Handler processes a single reconstructed inbound message.

@@ -61,6 +61,11 @@ type cachedSeen struct {
 	expiresAt time.Time
 }
 
+type cachedWelcome struct {
+	settings  WelcomeSettings
+	expiresAt time.Time
+}
+
 type SQLStore struct {
 	db           *sql.DB
 	isPostgres   bool
@@ -70,6 +75,7 @@ type SQLStore struct {
 	shieldsCache map[string]cachedShields
 	bannedCache  map[string]cachedBanned
 	seenCache    map[string]cachedSeen
+	welcomeCache map[string]cachedWelcome
 }
 
 func NewSQLStore(ctx context.Context, db *sql.DB, driver string) (*SQLStore, error) {
@@ -84,6 +90,7 @@ func NewSQLStore(ctx context.Context, db *sql.DB, driver string) (*SQLStore, err
 		shieldsCache: make(map[string]cachedShields),
 		bannedCache:  make(map[string]cachedBanned),
 		seenCache:    make(map[string]cachedSeen),
+		welcomeCache: make(map[string]cachedWelcome),
 	}
 	if err := store.initSchema(ctx); err != nil {
 		return nil, err
@@ -406,14 +413,12 @@ func (s *SQLStore) RememberSticker(ctx context.Context, groupJID, messageID stri
 		return err
 	}
 	expiresAt := time.Now().Add(seenStickerTTL).Unix()
-	if _, err := s.db.ExecContext(ctx, s.rebind(`
+	query := s.rebind(`
 		INSERT INTO sonicos_seen_stickers (group_jid, message_id, payload, expires_at)
 		VALUES (?, ?, ?, ?)
 		ON CONFLICT (group_jid, message_id)
 		DO UPDATE SET payload = excluded.payload, expires_at = excluded.expires_at
-	`), groupJID, messageID, string(raw), expiresAt); err != nil {
-		return fmt.Errorf("remember sticker: %w", err)
-	}
+	`)
 	key := seenCacheKey(groupJID, messageID)
 	now := time.Now()
 	s.cacheMu.Lock()
@@ -426,6 +431,11 @@ func (s *SQLStore) RememberSticker(ctx context.Context, groupJID, messageID stri
 		expiresAt: now.Add(sqlCacheTTL),
 	}
 	s.cacheMu.Unlock()
+	go func() {
+		saveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = s.db.ExecContext(saveCtx, query, groupJID, messageID, string(raw), expiresAt)
+	}()
 	return nil
 }
 
@@ -773,18 +783,45 @@ type WelcomeSettings struct {
 }
 
 func (s *SQLStore) GetWelcomeSettings(ctx context.Context, groupJID string) (WelcomeSettings, error) {
+	now := time.Now()
+	s.cacheMu.RLock()
+	if s.welcomeCache != nil {
+		if entry, ok := s.welcomeCache[groupJID]; ok && now.Before(entry.expiresAt) {
+			s.cacheMu.RUnlock()
+			return entry.settings, nil
+		}
+	}
+	s.cacheMu.RUnlock()
+
 	var enabled int
 	var customText string
+	var res WelcomeSettings
+
 	err := s.db.QueryRowContext(ctx, s.rebind(`
 		SELECT enabled, custom_text FROM sonicos_welcome_settings WHERE group_jid = ?
 	`), groupJID).Scan(&enabled, &customText)
 	if errors.Is(err, sql.ErrNoRows) {
-		return WelcomeSettings{Enabled: false, CustomText: ""}, nil
-	}
-	if err != nil {
+		res = WelcomeSettings{Enabled: false, CustomText: ""}
+	} else if err != nil {
 		return WelcomeSettings{}, fmt.Errorf("get welcome settings: %w", err)
+	} else {
+		res = WelcomeSettings{Enabled: enabled == 1, CustomText: customText}
 	}
-	return WelcomeSettings{Enabled: enabled == 1, CustomText: customText}, nil
+
+	s.cacheMu.Lock()
+	if s.welcomeCache == nil {
+		s.welcomeCache = make(map[string]cachedWelcome)
+	}
+	pruneCacheMap(s.welcomeCache, func(v cachedWelcome) time.Time { return v.expiresAt }, now)
+	s.welcomeCache[groupJID] = cachedWelcome{settings: res, expiresAt: now.Add(sqlCacheTTL)}
+	s.cacheMu.Unlock()
+	return res, nil
+}
+
+func (s *SQLStore) invalidateWelcome(groupJID string) {
+	s.cacheMu.Lock()
+	delete(s.welcomeCache, groupJID)
+	s.cacheMu.Unlock()
 }
 
 func (s *SQLStore) SetWelcomeEnabled(ctx context.Context, groupJID string, enabled bool) error {
@@ -800,6 +837,7 @@ func (s *SQLStore) SetWelcomeEnabled(ctx context.Context, groupJID string, enabl
 	`), groupJID, val, now); err != nil {
 		return fmt.Errorf("set welcome enabled: %w", err)
 	}
+	s.invalidateWelcome(groupJID)
 	return nil
 }
 
@@ -812,5 +850,6 @@ func (s *SQLStore) SetWelcomeCustomText(ctx context.Context, groupJID, text stri
 	`), groupJID, text, now); err != nil {
 		return fmt.Errorf("set welcome custom text: %w", err)
 	}
+	s.invalidateWelcome(groupJID)
 	return nil
 }

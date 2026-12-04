@@ -182,6 +182,7 @@ const (
 
 type GroupParticipant struct {
 	JID          string
+	LID          string
 	PhoneNumber  string
 	IsAdmin      bool
 	IsSuperAdmin bool
@@ -193,6 +194,7 @@ type GroupInfo struct {
 	Topic        string
 	Owner        string
 	BotJID       string
+	BotLID       string
 	Locked       bool
 	Announce     bool
 	Approval     bool

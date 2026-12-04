@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"go.mau.fi/whatsmeow/types/events"
+	"github.com/polymorfa/hypermeow/types/events"
 	"google.golang.org/protobuf/proto"
 )
 

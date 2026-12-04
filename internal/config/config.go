@@ -42,15 +42,19 @@ func Load() (Config, error) {
 	}
 
 	platform, hasVolume := detectCloudPlatform()
-	dbURL := env("DATABASE_URL", "file:./data/sonicos.db?_foreign_keys=on&_journal_mode=WAL&_busy_timeout=5000")
-	dbDriver := normalizeDriver(env("DATABASE_DRIVER", "sqlite3"), dbURL)
-	if dbDriver == "pgx" {
-		normalized, err := normalizePostgresURL(dbURL)
-		if err != nil {
-			return Config{}, fmt.Errorf("invalid Postgres DATABASE_URL: %w", err)
-		}
-		dbURL = normalized
+	dbURL := strings.TrimSpace(os.Getenv("DATABASE_URL"))
+	if dbURL == "" {
+		return Config{}, fmt.Errorf("DATABASE_URL is required (PostgreSQL / Supabase connection string)")
 	}
+	dbDriver := normalizeDriver(env("DATABASE_DRIVER", "pgx"), dbURL)
+	if dbDriver != "pgx" {
+		return Config{}, fmt.Errorf("DATABASE_DRIVER must be pgx (PostgreSQL / Supabase)")
+	}
+	normalized, err := normalizePostgresURL(dbURL)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid Postgres DATABASE_URL: %w", err)
+	}
+	dbURL = normalized
 
 	cfg := Config{
 		DatabaseDriver:      dbDriver,
@@ -63,13 +67,12 @@ func Load() (Config, error) {
 		CORSAllowedOrigins:  splitCSV(os.Getenv("CORS_ALLOWED_ORIGINS")),
 		CloudPlatform:       platform,
 		HasPersistentVolume: hasVolume,
-		CloudEphemeral:      platform != "" && !hasVolume && dbDriver == "sqlite3",
+		CloudEphemeral:      false,
 		AutoApproveRequests: envBool("AUTO_APPROVE_REQUESTS", false),
 		BlockedNumbers:      splitCSV(os.Getenv("BLOCKED_NUMBERS")),
 		OwnerJIDs:           mergeCSV(splitCSV(os.Getenv("BOT_OWNER_JIDS")), splitCSV(os.Getenv("BOT_OWNER"))),
 	}
 
-	var err error
 	cfg.CommandTimeout, err = envDuration("COMMAND_TIMEOUT", 60*time.Second)
 	if err != nil {
 		return Config{}, err
@@ -91,8 +94,8 @@ func Load() (Config, error) {
 	if cfg.Prefix == "" {
 		return Config{}, fmt.Errorf("BOT_PREFIX cannot be empty")
 	}
-	if cfg.DatabaseDriver != "sqlite3" && cfg.DatabaseDriver != "pgx" {
-		return Config{}, fmt.Errorf("DATABASE_DRIVER must be sqlite3 or pgx")
+	if cfg.DatabaseDriver != "pgx" {
+		return Config{}, fmt.Errorf("DATABASE_DRIVER must be pgx")
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, fmt.Errorf("DATABASE_URL cannot be empty")
@@ -101,19 +104,15 @@ func Load() (Config, error) {
 }
 
 // Cloud reports the detected hosting platform, whether a persistent volume is
-// attached, and whether the runtime is ephemeral (volume-less cloud with SQLite).
+// attached, and whether the runtime is ephemeral.
 func Cloud() (platform string, hasPersistentVolume bool, ephemeral bool) {
 	platform, hasVolume := detectCloudPlatform()
-	dbDriver := DBDriver()
-	ephemeral = platform != "" && !hasVolume && dbDriver == "sqlite3"
-	return platform, hasVolume, ephemeral
+	return platform, hasVolume, false
 }
 
-// DBDriver returns the effective database driver (sqlite3 or pgx) from the
-// environment, without performing a full Load.
+// DBDriver returns the effective database driver (pgx).
 func DBDriver() string {
-	dbURL := env("DATABASE_URL", "file:./data/sonicos.db?_foreign_keys=on&_journal_mode=WAL&_busy_timeout=5000")
-	return normalizeDriver(env("DATABASE_DRIVER", "sqlite3"), dbURL)
+	return "pgx"
 }
 
 func detectCloudPlatform() (platform string, hasVolume bool) {
@@ -167,7 +166,7 @@ func normalizePostgresURL(rawURL string) (string, error) {
 		q.Set("sslmode", "require")
 	}
 
-	if (strings.Contains(host, "pooler.supabase.com") || port == "6543") && !q.Has("default_query_exec_mode") {
+	if (port == "6543" || (strings.Contains(host, "pooler.supabase.com") && port != "5432")) && !q.Has("default_query_exec_mode") {
 		q.Set("default_query_exec_mode", "simple_protocol")
 	}
 	u.RawQuery = q.Encode()

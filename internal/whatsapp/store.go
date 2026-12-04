@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/SafwanGanz/Sonicos/internal/database"
-	"go.mau.fi/whatsmeow/store/sqlstore"
+	"github.com/polymorfa/hypermeow/store/sqlstore"
 )
 
 func OpenStore(ctx context.Context, driver, address string) (*sqlstore.Container, error) {

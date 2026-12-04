@@ -16,8 +16,9 @@ import (
 	"github.com/SafwanGanz/Sonicos/internal/owner"
 	_ "github.com/SafwanGanz/Sonicos/internal/plugins"
 	"github.com/SafwanGanz/Sonicos/internal/queue"
+	"github.com/SafwanGanz/Sonicos/internal/streaming"
 	"github.com/SafwanGanz/Sonicos/internal/whatsapp"
-	"go.mau.fi/whatsmeow/store/sqlstore"
+	"github.com/polymorfa/hypermeow/store/sqlstore"
 )
 
 // App holds the fully-wired application dependencies.
@@ -28,9 +29,9 @@ type App struct {
 	registry *command.Registry
 	db       *sql.DB
 	store    *sqlstore.Container
-	queue    *queue.Queue
-	modStore *moderation.SQLStore
-	bot      *whatsapp.Bot
+	queue     *queue.Queue
+	modStore  *moderation.SQLStore
+	bot       *whatsapp.Bot
 	server   *http.Server
 }
 
@@ -72,9 +73,7 @@ func Bootstrap(ctx context.Context) (*App, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	if cfg.DatabaseDriver == "pgx" {
-		bot.EnableFastStore(ctx, db)
-	}
+	bot.EnableFastStore(ctx, db)
 
 	q, err := queue.New(ctx, db, cfg.DatabaseDriver, logger)
 	if err != nil {
@@ -91,6 +90,7 @@ func Bootstrap(ctx context.Context) (*App, error) {
 		return nil, err
 	}
 	bot.SetModerationStore(modStore)
+	streaming.SetClient(bot.CallClient())
 
 	app := &App{
 		cfg:      cfg,
