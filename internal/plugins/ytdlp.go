@@ -420,6 +420,26 @@ func makeOption(label, kind, formatSpec, sortSpec, audioBitrate string, estBytes
 	}
 }
 
+func videoFormatSelector(maxHeight int) string {
+	if maxHeight > 0 {
+		return fmt.Sprintf(
+			"bestvideo[height<=%[1]d][vcodec^=avc]+bestaudio[acodec^=mp4a]/"+
+				"bestvideo[height<=%[1]d][vcodec^=avc]+bestaudio[acodec!=?none]/"+
+				"best[height<=%[1]d][vcodec^=avc]/"+
+				"bestvideo[height<=%[1]d][vcodec!=?none]+bestaudio[acodec!=?none]/"+
+				"bestvideo[height<=%[1]d]+bestaudio/"+
+				"best[height<=%[1]d]/best",
+			maxHeight,
+		)
+	}
+	return "bestvideo[vcodec^=avc]+bestaudio[acodec^=mp4a]/" +
+		"bestvideo[vcodec^=avc]+bestaudio[acodec!=?none]/" +
+		"best[vcodec^=avc]/" +
+		"bestvideo[vcodec!=?none]+bestaudio[acodec!=?none]/" +
+		"bestvideo+bestaudio/" +
+		"best"
+}
+
 func buildQualityOptions(meta *ytdlpMeta, maxBytes int64) []dlOption {
 	if meta == nil {
 		meta = &ytdlpMeta{}
@@ -480,7 +500,7 @@ func buildQualityOptions(meta *ytdlpMeta, maxBytes int64) []dlOption {
 				opt := makeOption(
 					label,
 					"video",
-					fmt.Sprintf("bestvideo[height<=%d][vcodec^=avc]+bestaudio[acodec^=mp4a]/best[height<=%d][vcodec^=avc]/bestvideo[height<=%d][vcodec!=none]+bestaudio[acodec!=none]/best[height<=%d][vcodec!=none]/best[vcodec!=none]", tier.maxH, tier.maxH, tier.maxH, tier.maxH),
+					videoFormatSelector(tier.maxH),
 					fmt.Sprintf("vcodec:h264,acodec:aac,res:%d,ext:mp4:m4a", tier.maxH),
 					"",
 					minEst,
@@ -515,7 +535,7 @@ func buildQualityOptions(meta *ytdlpMeta, maxBytes int64) []dlOption {
 			videoOpts = append(videoOpts, makeOption(
 				label,
 				"video",
-				"bestvideo[vcodec^=avc]+bestaudio[acodec^=mp4a]/best[vcodec^=avc]/bestvideo[vcodec!=none]+bestaudio[acodec!=none]/best[vcodec!=none]/best",
+				videoFormatSelector(0),
 				"vcodec:h264,acodec:aac,ext:mp4:m4a",
 				"",
 				bestEst,
@@ -565,23 +585,23 @@ func presetToOption(preset string) (dlOption, bool) {
 		return makeOption("🎵 Audio · MP3", "audio", "bestaudio/best", "", "0", 0), true
 	case "video", "mp4", "best":
 		return makeOption("🎬 Video · Best", "video",
-			"bestvideo[height<=720][vcodec^=avc]+bestaudio[acodec^=mp4a]/best[height<=720][vcodec^=avc]/bestvideo[height<=720][vcodec!=none]+bestaudio[acodec!=none]/best[height<=720][vcodec!=none]/best[vcodec!=none]",
+			videoFormatSelector(720),
 			"vcodec:h264,acodec:aac,res:720,ext:mp4:m4a", "", 0), true
 	case "1080p", "1080":
 		return makeOption("🎬 Video · 1080p", "video",
-			"bestvideo[height<=1080][vcodec^=avc]+bestaudio[acodec^=mp4a]/best[height<=1080][vcodec^=avc]/bestvideo[height<=1080][vcodec!=none]+bestaudio[acodec!=none]/best[height<=1080][vcodec!=none]/best[vcodec!=none]",
+			videoFormatSelector(1080),
 			"vcodec:h264,acodec:aac,res:1080,ext:mp4:m4a", "", 0), true
 	case "720p", "720":
 		return makeOption("🎬 Video · 720p", "video",
-			"bestvideo[height<=720][vcodec^=avc]+bestaudio[acodec^=mp4a]/best[height<=720][vcodec^=avc]/bestvideo[height<=720][vcodec!=none]+bestaudio[acodec!=none]/best[height<=720][vcodec!=none]/best[vcodec!=none]",
+			videoFormatSelector(720),
 			"vcodec:h264,acodec:aac,res:720,ext:mp4:m4a", "", 0), true
 	case "480p", "480":
 		return makeOption("🎬 Video · 480p", "video",
-			"bestvideo[height<=480][vcodec^=avc]+bestaudio[acodec^=mp4a]/best[height<=480][vcodec^=avc]/bestvideo[height<=480][vcodec!=none]+bestaudio[acodec!=none]/best[height<=480][vcodec!=none]/best[vcodec!=none]",
+			videoFormatSelector(480),
 			"vcodec:h264,acodec:aac,res:480,ext:mp4:m4a", "", 0), true
 	case "360p", "360":
 		return makeOption("🎬 Video · 360p", "video",
-			"bestvideo[height<=360][vcodec^=avc]+bestaudio[acodec^=mp4a]/best[height<=360][vcodec^=avc]/bestvideo[height<=360][vcodec!=none]+bestaudio[acodec!=none]/best[height<=360][vcodec!=none]/best[vcodec!=none]",
+			videoFormatSelector(360),
 			"vcodec:h264,acodec:aac,res:360,ext:mp4:m4a", "", 0), true
 	default:
 		return dlOption{}, false
@@ -636,7 +656,7 @@ func downloadOption(ctx context.Context, mediaURL string, opt dlOption) (*mediaF
 	} else {
 		formatSpec := opt.FormatSpec
 		if formatSpec == "" {
-			formatSpec = "bestvideo[height<=720][vcodec^=avc]+bestaudio[acodec^=mp4a]/best[height<=720][vcodec^=avc]/bestvideo[height<=720][vcodec!=none]+bestaudio[acodec!=none]/best[height<=720][vcodec!=none]/best[vcodec!=none]"
+			formatSpec = videoFormatSelector(720)
 		}
 		args = append(args, "-f", formatSpec)
 		if opt.SortSpec != "" {
@@ -656,7 +676,7 @@ func downloadOption(ctx context.Context, mediaURL string, opt dlOption) (*mediaF
 	if err != nil {
 		if opt.Kind != "audio" && strings.Contains(string(output), "Requested format is not available") {
 			fallbackArgs := []string{
-				"-f", "best[vcodec!=none]/best",
+				"-f", "bestvideo+bestaudio/best",
 				"--merge-output-format", "mp4",
 				"--postprocessor-args", "Merger+ffmpeg:-movflags +faststart",
 			}

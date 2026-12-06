@@ -294,7 +294,7 @@ func probeGallery(ctx context.Context, mediaURL string) (*galleryMeta, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	args := []string{"-j", "--range", fmt.Sprintf("1-%d", maxGalleryItems)}
+	args := []string{"-J", "--range", fmt.Sprintf("1-%d", maxGalleryItems)}
 	args = append(args, cookieArgs()...)
 	args = append(args, proxyArgs(mediaURL)...)
 	args = append(args, "--", mediaURL)
@@ -400,7 +400,7 @@ func parseGalleryJSON(raw []byte, fallbackTitle string) (*galleryMeta, error) {
 				}
 			}
 			kind := "image"
-			if isVideoExt(ext) {
+			if isVideoExt(ext) || strings.HasPrefix(strings.ToLower(itemURL), "ytdl:") || strings.EqualFold(ext, "m3u8") || strings.EqualFold(ext, "mpd") {
 				kind = "video"
 			}
 			meta.Items = append(meta.Items, galleryItem{

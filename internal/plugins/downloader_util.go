@@ -310,11 +310,16 @@ func mimeFromInfo(info media.Info) string {
 }
 
 func truncateOutput(s string) string {
-	lines := strings.Split(s, "\n")
-	if len(lines) > 5 {
-		return strings.Join(lines[:5], "\n") + "\n... (truncated)"
+	var nonEmpty []string
+	for _, line := range strings.Split(s, "\n") {
+		if strings.TrimSpace(line) != "" {
+			nonEmpty = append(nonEmpty, line)
+		}
 	}
-	return s
+	if len(nonEmpty) <= 6 {
+		return strings.Join(nonEmpty, "\n")
+	}
+	return "... (truncated)\n" + strings.Join(nonEmpty[len(nonEmpty)-6:], "\n")
 }
 
 func formatSize(bytes int64) string {

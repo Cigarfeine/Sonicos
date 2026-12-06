@@ -524,3 +524,23 @@ func TestHandleDownloadPollVoteRevokesMenuAndSendsStatus(t *testing.T) {
 		t.Fatalf("expected zero replies on second vote of consumed poll, got %d", len(secondReplies))
 	}
 }
+
+func TestVideoFormatSelectorAndTruncateOutput(t *testing.T) {
+	sel720 := videoFormatSelector(720)
+	if !strings.Contains(sel720, "[acodec!=?none]") || !strings.Contains(sel720, "bestvideo[height<=720]+bestaudio") {
+		t.Fatalf("expected selector to allow unknown acodec and split HLS fallback, got %q", sel720)
+	}
+	selBest := videoFormatSelector(0)
+	if !strings.Contains(selBest, "bestvideo+bestaudio/best") {
+		t.Fatalf("expected best selector fallback, got %q", selBest)
+	}
+
+	raw := strings.Join([]string{
+		"line1", "line2", "line3", "line4", "line5", "line6", "line7",
+		"ERROR: [Pinterest] 123: Requested format is not available",
+	}, "\n")
+	trimmed := truncateOutput(raw)
+	if !strings.Contains(trimmed, "ERROR: [Pinterest]") {
+		t.Fatalf("expected truncateOutput to keep trailing ERROR line, got %q", trimmed)
+	}
+}

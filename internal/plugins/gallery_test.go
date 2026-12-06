@@ -370,3 +370,15 @@ func TestResolveProxyURL(t *testing.T) {
 		t.Fatalf("expected invalid proxy URLs to be ignored, got %q", got)
 	}
 }
+
+func TestParseGalleryJSONTreatsYTDLAndM3U8AsVideo(t *testing.T) {
+	raw := `[2, {"title": "Pinterest Pin"}]
+[3, "ytdl:https://v1.pinimg.com/videos/iht/hls/clip.m3u8", {"extension": "m3u8"}]`
+	meta, err := parseGalleryJSON([]byte(raw), "fallback")
+	if err != nil {
+		t.Fatalf("parseGalleryJSON: %v", err)
+	}
+	if len(meta.Items) != 1 || meta.Items[0].Kind != "video" {
+		t.Fatalf("expected 1 video item for ytdl/m3u8, got %+v", meta.Items)
+	}
+}
