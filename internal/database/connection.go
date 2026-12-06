@@ -31,9 +31,9 @@ func Open(ctx context.Context, driver, address string) (*sql.DB, error) {
 		db.SetMaxIdleConns(1)
 	} else {
 		db.SetMaxOpenConns(10)
-		db.SetMaxIdleConns(5)
+		db.SetMaxIdleConns(10)
 		db.SetConnMaxLifetime(15 * time.Minute)
-		db.SetConnMaxIdleTime(2 * time.Minute)
+		db.SetConnMaxIdleTime(5 * time.Minute)
 	}
 
 	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)

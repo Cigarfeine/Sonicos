@@ -1,12 +1,28 @@
 package welcomecard
 
 import (
+	"bytes"
 	"image"
 	"image/color"
 	"strings"
+	"sync"
 
 	"github.com/fogleman/gg"
 	xdraw "golang.org/x/image/draw"
+)
+
+type helpCardCacheEntry struct {
+	once  sync.Once
+	jpeg  []byte
+	thumb []byte
+	w     int
+	h     int
+	err   error
+}
+
+var (
+	darkHelpCardCache  helpCardCacheEntry
+	lightHelpCardCache helpCardCacheEntry
 )
 
 // HelpCardOptions configures the plain, bold 1600x560 Sonicos logo banner for !help / !menu.
@@ -22,9 +38,31 @@ type HelpCardOptions struct {
 	ThemeMode     string
 }
 
+// WarmHelpCards pre-renders both the dark and light help banners into the
+// in-memory cache so the first !help command responds immediately.
+func WarmHelpCards() {
+	_, _, _, _, _ = GenerateHelpCardJPEG(HelpCardOptions{ThemeMode: "dark"})
+	_, _, _, _, _ = GenerateHelpCardJPEG(HelpCardOptions{ThemeMode: "light"})
+}
+
 // GenerateHelpCardJPEG renders an ultra-minimal 1600x560 banner containing only
 // the plain matte dark/light background, the bold orange square emblem, and SONICOS.
 func GenerateHelpCardJPEG(o HelpCardOptions) ([]byte, []byte, int, int, error) {
+	isLight := strings.EqualFold(strings.TrimSpace(o.ThemeMode), "light")
+	entry := &darkHelpCardCache
+	if isLight {
+		entry = &lightHelpCardCache
+	}
+	entry.once.Do(func() {
+		entry.jpeg, entry.thumb, entry.w, entry.h, entry.err = renderHelpCardJPEG(isLight)
+	})
+	if entry.err != nil {
+		return nil, nil, 0, 0, entry.err
+	}
+	return bytes.Clone(entry.jpeg), bytes.Clone(entry.thumb), entry.w, entry.h, nil
+}
+
+func renderHelpCardJPEG(isLight bool) ([]byte, []byte, int, int, error) {
 	fonts, err := defaultFontSet()
 	if err != nil {
 		return nil, nil, 0, 0, err
@@ -38,8 +76,6 @@ func GenerateHelpCardJPEG(o HelpCardOptions) ([]byte, []byte, int, int, error) {
 	W := float64(outW) * ss
 	H := float64(outH) * ss
 	u := ss
-
-	isLight := strings.EqualFold(strings.TrimSpace(o.ThemeMode), "light")
 
 	bgCol := color.NRGBA{0x0d, 0x0d, 0x0e, 255}    // deep matte dark
 	fgCol := color.NRGBA{0xff, 0xff, 0xff, 255}    // crisp pure white

@@ -199,3 +199,10 @@ func TestBuildGoodbyeCaption(t *testing.T) {
 		t.Fatalf("expected display-name fallback when mentionUser is empty, got %q", noMention)
 	}
 }
+
+func TestResolvePublicNameUsesHintWithoutClient(t *testing.T) {
+	got := (&Service{}).ResolvePublicName(context.Background(), "12345@g.us", "15551234567@s.whatsapp.net", "Arshad")
+	if got != "Arshad" {
+		t.Fatalf("expected hint %q without client lookup, got %q", "Arshad", got)
+	}
+}

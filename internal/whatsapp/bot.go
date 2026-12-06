@@ -552,7 +552,7 @@ func (b *Bot) deliverMessage(ctx context.Context, evt *events.Message) {
 		return
 	}
 
-	inserted, err := b.jobs.Enqueue(ctx, evt)
+	inserted, err := b.jobs.EnqueueAndClaim(ctx, evt)
 	if err != nil {
 		b.logger.Error("persist incoming message failed", "chat", evt.Info.Chat.String(), "message_id", evt.Info.ID, "error", err)
 		return
@@ -564,8 +564,18 @@ func (b *Bot) deliverMessage(ctx context.Context, evt *events.Message) {
 	select {
 	case b.queue <- evt:
 	case <-ctx.Done():
+		relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		if relErr := b.jobs.ReleaseToPending(relCtx, evt.Info.Chat.String(), string(evt.Info.ID)); relErr != nil && b.logger != nil {
+			b.logger.Warn("release unqueued message job failed", "chat", evt.Info.Chat.String(), "message_id", evt.Info.ID, "error", relErr)
+		}
+		relCancel()
 	default:
-		// The durable row exists; the recovery sweeper will pick it up.
+		// Revert to pending so the recovery sweeper can pick it up immediately.
+		relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		if relErr := b.jobs.ReleaseToPending(relCtx, evt.Info.Chat.String(), string(evt.Info.ID)); relErr != nil && b.logger != nil {
+			b.logger.Warn("release unqueued message job failed", "chat", evt.Info.Chat.String(), "message_id", evt.Info.ID, "error", relErr)
+		}
+		relCancel()
 		if b.logger != nil {
 			b.logger.Debug("message persisted; awaiting sweeper pickup", "chat", evt.Info.Chat.String(), "message_id", evt.Info.ID)
 		}

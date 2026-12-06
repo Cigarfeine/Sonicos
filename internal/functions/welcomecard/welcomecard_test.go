@@ -262,3 +262,45 @@ func TestGenerateQuoteGroupInfoAndLeaderboardJPEG(t *testing.T) {
 		t.Fatalf("invalid helpcard JPEG: %v", err)
 	}
 }
+
+func TestGenerateHelpCardJPEGCachedAndImmutable(t *testing.T) {
+	for _, theme := range []string{"dark", "light"} {
+		t.Run(theme, func(t *testing.T) {
+			jpeg1, thumb1, w1, h1, err := GenerateHelpCardJPEG(HelpCardOptions{ThemeMode: theme})
+			if err != nil {
+				t.Fatalf("first GenerateHelpCardJPEG(%s) failed: %v", theme, err)
+			}
+			if w1 != 1600 || h1 != 560 || len(thumb1) == 0 {
+				t.Fatalf("unexpected dimensions %dx%d thumb=%d", w1, h1, len(thumb1))
+			}
+
+			// Mutate returned slices to ensure cached buffers are isolated.
+			originalFirst := append([]byte(nil), jpeg1...)
+			for i := range jpeg1 {
+				jpeg1[i] = 0
+			}
+			for i := range thumb1 {
+				thumb1[i] = 0
+			}
+
+			start := time.Now()
+			jpeg2, thumb2, w2, h2, err := GenerateHelpCardJPEG(HelpCardOptions{ThemeMode: theme})
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("cached GenerateHelpCardJPEG(%s) failed: %v", theme, err)
+			}
+			if elapsed >= 50*time.Millisecond {
+				t.Fatalf("expected cached GenerateHelpCardJPEG(%s) < 50ms, took %v", theme, elapsed)
+			}
+			if w2 != 1600 || h2 != 560 || len(thumb2) == 0 {
+				t.Fatalf("unexpected cached dimensions %dx%d thumb=%d", w2, h2, len(thumb2))
+			}
+			if !bytes.Equal(jpeg2, originalFirst) {
+				t.Fatalf("cached JPEG was corrupted by caller mutation")
+			}
+			if _, err := jpeg.Decode(bytes.NewReader(jpeg2)); err != nil {
+				t.Fatalf("invalid cached JPEG: %v", err)
+			}
+		})
+	}
+}

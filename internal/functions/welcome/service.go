@@ -318,11 +318,11 @@ func (s *Service) RenderWelcomePreview(ctx context.Context, groupJIDStr string) 
 
 // ResolvePublicName implements command.ProfileLookup.
 func (s *Service) ResolvePublicName(ctx context.Context, groupJIDStr, targetJIDStr, nameHint string) string {
+	if hint := strings.TrimSpace(nameHint); hint != "" && !strings.EqualFold(hint, fallbackMemberName) {
+		return hint
+	}
 	targetJID, err := types.ParseJID(targetJIDStr)
 	if err != nil {
-		if hint := strings.TrimSpace(nameHint); hint != "" {
-			return hint
-		}
 		return fallbackMemberName
 	}
 	var groupInfo *types.GroupInfo

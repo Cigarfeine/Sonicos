@@ -17,8 +17,8 @@ import (
 )
 
 // processJob wraps processMessage with durable queue accounting when a message
-// queue is configured. The claim is atomic, so a message delivered both via the
-// in-memory channel and via the recovery sweeper is processed exactly once.
+// queue is configured. Live messages are pre-claimed atomically on enqueue via
+// EnqueueAndClaim so duplicate deliveries are dropped without a second DB claim.
 func (b *Bot) processJob(ctx context.Context, evt *events.Message) error {
 	if evt == nil || evt.Message == nil {
 		return nil
@@ -26,7 +26,7 @@ func (b *Bot) processJob(ctx context.Context, evt *events.Message) error {
 	if b.jobProc == nil {
 		return b.processMessage(ctx, evt)
 	}
-	return b.jobProc.Process(ctx, evt)
+	return b.jobProc.ProcessPreClaimed(ctx, evt, 1)
 }
 
 func (b *Bot) rememberSoundSticker(ctx context.Context, chatJID, messageID string, msg *waE2E.Message) {

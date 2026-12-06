@@ -12,7 +12,6 @@ import (
 	command "github.com/SafwanGanz/Sonicos/internal/commands"
 	"github.com/SafwanGanz/Sonicos/internal/config"
 	"github.com/SafwanGanz/Sonicos/internal/functions/welcomecard"
-	"github.com/SafwanGanz/Sonicos/internal/shared"
 )
 
 func init() {
@@ -187,7 +186,7 @@ func groupRegisteredCommands(commands []command.Command) map[string][]command.Co
 
 func helpSessionStats(ctx context.Context, msg command.Message) (requester, hostLabel string, ramMB float64, uptimeStr string) {
 	requester = strings.TrimSpace(msg.SenderName)
-	if msg.ProfileLookup != nil && msg.Sender != "" {
+	if (requester == "" || requester == "New Member") && msg.ProfileLookup != nil && msg.Sender != "" {
 		if resolved := strings.TrimSpace(msg.ProfileLookup.ResolvePublicName(ctx, msg.Chat, msg.Sender, requester)); resolved != "" && resolved != "New Member" {
 			requester = resolved
 		}
@@ -280,32 +279,29 @@ func help(ctx context.Context, msg command.Message, args []string, reply command
 		}
 	}
 
-	if release, slotErr := shared.AcquireRenderSlot(ctx); slotErr == nil {
-		jpegData, thumbData, w, h, renderErr := welcomecard.GenerateHelpCardJPEG(welcomecard.HelpCardOptions{
-			Title:         "Sonicos",
-			Prefix:        prefix,
-			CommandCount:  len(commands),
-			CategoryCount: len(catNames),
-			Uptime:        uptimeStr,
-			Categories:    catNames,
-			RequestedBy:   requester,
-			ThemeMode:     themeMode,
+	jpegData, thumbData, w, h, renderErr := welcomecard.GenerateHelpCardJPEG(welcomecard.HelpCardOptions{
+		Title:         "Sonicos",
+		Prefix:        prefix,
+		CommandCount:  len(commands),
+		CategoryCount: len(catNames),
+		Uptime:        uptimeStr,
+		Categories:    catNames,
+		RequestedBy:   requester,
+		ThemeMode:     themeMode,
+	})
+	if renderErr == nil && len(jpegData) > 0 {
+		return reply(ctx, command.Reply{
+			Image: &command.ImageReply{
+				Data:     jpegData,
+				Thumb:    thumbData,
+				MIMEType: "image/jpeg",
+				Width:    uint32(w),
+				Height:   uint32(h),
+				Caption:  caption,
+			},
 		})
-		release()
-		if renderErr == nil && len(jpegData) > 0 {
-			return reply(ctx, command.Reply{
-				Image: &command.ImageReply{
-					Data:     jpegData,
-					Thumb:    thumbData,
-					MIMEType: "image/jpeg",
-					Width:    uint32(w),
-					Height:   uint32(h),
-					Caption:  caption,
-				},
-			})
-		} else if renderErr != nil {
-			slog.Warn("render help banner failed, falling back to text", "error", renderErr)
-		}
+	} else if renderErr != nil {
+		slog.Warn("render help banner failed, falling back to text", "error", renderErr)
 	}
 
 	return reply(ctx, command.Reply{Text: caption})

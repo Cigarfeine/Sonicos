@@ -36,12 +36,30 @@ func init() {
 	}
 }
 
-func watchGroupActivity(ctx context.Context, msg command.Message, _ command.ReplyFunc) error {
+var activityWriteSem = make(chan struct{}, 32)
+
+func watchGroupActivity(_ context.Context, msg command.Message, _ command.ReplyFunc) error {
 	if !msg.Group || msg.FromMe || msg.ModerationStore == nil {
 		return nil
 	}
-	if err := msg.ModerationStore.RecordActivity(ctx, msg.Chat, msg.Sender, msg.SenderName, msg.Sticker != nil); err != nil {
-		slog.Debug("record group activity", "chat", msg.Chat, "sender", msg.Sender, "error", err)
+	store := msg.ModerationStore
+	chat := msg.Chat
+	sender := msg.Sender
+	senderName := msg.SenderName
+	isSticker := msg.Sticker != nil
+
+	select {
+	case activityWriteSem <- struct{}{}:
+		go func() {
+			defer func() { <-activityWriteSem }()
+			saveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := store.RecordActivity(saveCtx, chat, sender, senderName, isSticker); err != nil {
+				slog.Debug("record group activity", "chat", chat, "sender", sender, "error", err)
+			}
+		}()
+	default:
+		// Drop best-effort activity update under heavy DB backpressure so command lanes never stall.
 	}
 	return nil
 }

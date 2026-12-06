@@ -3,9 +3,11 @@ package plugins
 import (
 	"bytes"
 	"context"
+	"image"
 	"image/jpeg"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SafwanGanz/Sonicos/internal/commands"
 )
@@ -78,5 +80,60 @@ func TestHelpCategoryAndCommandLookup(t *testing.T) {
 	}
 	if !strings.Contains(cmdReply.Text, "*!remind*") || !strings.Contains(cmdReply.Text, "`!reminder`") {
 		t.Fatalf("expected command detail view with aliases for remind, got:\n%s", cmdReply.Text)
+	}
+}
+
+type failOnResolveProfileLookup struct {
+	t *testing.T
+}
+
+func (f failOnResolveProfileLookup) ResolvePublicName(_ context.Context, _, _, _ string) string {
+	f.t.Helper()
+	f.t.Fatalf("unexpected ResolvePublicName call when SenderName is already present")
+	return ""
+}
+
+func (failOnResolveProfileLookup) FetchAvatar(_ context.Context, _, _ string) image.Image {
+	return nil
+}
+
+func (failOnResolveProfileLookup) FetchGroupIcon(_ context.Context, _ string) image.Image {
+	return nil
+}
+
+func TestHelpSkipsProfileLookupWhenSenderNamePresent(t *testing.T) {
+	msg := command.Message{
+		Chat:          "12345@g.us",
+		Group:         true,
+		Sender:        "15551234567@s.whatsapp.net",
+		SenderName:    "Alchemist",
+		ProfileLookup: failOnResolveProfileLookup{t: t},
+	}
+
+	var first command.Reply
+	if err := help(context.Background(), msg, nil, func(_ context.Context, r command.Reply) error {
+		first = r
+		return nil
+	}); err != nil {
+		t.Fatalf("first help returned error: %v", err)
+	}
+	if first.Image == nil || !strings.Contains(first.Image.Caption, "> *User:* Alchemist") {
+		t.Fatalf("unexpected first !help reply: %+v", first)
+	}
+
+	start := time.Now()
+	var second command.Reply
+	if err := help(context.Background(), msg, nil, func(_ context.Context, r command.Reply) error {
+		second = r
+		return nil
+	}); err != nil {
+		t.Fatalf("second help returned error: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed >= 50*time.Millisecond {
+		t.Fatalf("expected cached !help to finish in < 50ms, took %v", elapsed)
+	}
+	if second.Image == nil || second.Image.Width != 1600 || second.Image.Height != 560 {
+		t.Fatalf("unexpected second !help reply: %+v", second)
 	}
 }
