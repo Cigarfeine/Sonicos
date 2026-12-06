@@ -2,6 +2,8 @@ package plugins
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -542,5 +544,57 @@ func TestVideoFormatSelectorAndTruncateOutput(t *testing.T) {
 	trimmed := truncateOutput(raw)
 	if !strings.Contains(trimmed, "ERROR: [Pinterest]") {
 		t.Fatalf("expected truncateOutput to keep trailing ERROR line, got %q", trimmed)
+	}
+}
+
+func TestSummarizeDownloadError(t *testing.T) {
+	t.Setenv("COOKIES_FILE", "")
+	t.Setenv("COOKIES_B64", "")
+
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "tiktok curl timeout",
+			err:  fmt.Errorf("probe failed: exit status 1\n[TikTok] 123: Downloading\nERROR: [TikTok] 123: Unable to download webpage: curl: (28) Connection timed out after 15001 milliseconds"),
+			want: "connection timed out (site unreachable or blocked)",
+		},
+		{
+			name: "isp ssl cert block",
+			err:  fmt.Errorf("probe failed: exit status 1\nERROR: [TikTok] 123: curl: (60) SSL: certificate subject name '103.99.206.86' does not match target hostname 'www.tiktok.com'"),
+			want: "SSL certificate error (site may be blocked on this network)",
+		},
+		{
+			name: "pinterest requested format unavailable",
+			err:  fmt.Errorf("yt-dlp failed: exit status 1\n[generic] Extracting URL: https://pin.it/abc\n[Pinterest] 999: Download Pin JSON metadata\nERROR: [Pinterest] 999: Requested format is not available. Use --list-formats"),
+			want: "requested quality/format is not available for this link",
+		},
+		{
+			name: "instagram login required without cookies",
+			err:  fmt.Errorf("gallery-dl failed: exit status 1\n[instagram][error] Redirect to login page"),
+			want: "login or cookies required (set COOKIES_FILE or COOKIES_B64)",
+		},
+		{
+			name: "context deadline",
+			err:  context.DeadlineExceeded,
+			want: "connection timed out (site unreachable or blocked)",
+		},
+		{
+			name: "generic ERROR line strips extractor prefix and URLs",
+			err:  errors.New("yt-dlp failed: exit status 1\n[SomeSite] abc: Downloading page\nERROR: [SomeSite] abc: Video codec requires paid subscription (caused by HTTPError 402). See https://example.com/help"),
+			want: "Video codec requires paid subscription",
+		},
+	}
+
+	for _, tc := range cases {
+		got := summarizeDownloadError(tc.err)
+		if got != tc.want {
+			t.Fatalf("%s: summarizeDownloadError() = %q, want %q", tc.name, got, tc.want)
+		}
+		if strings.Contains(got, "\n") || strings.Contains(got, "exit status") || strings.Contains(got, "[generic]") {
+			t.Fatalf("%s: summary should be concise 1-liner without raw logs, got %q", tc.name, got)
+		}
 	}
 }

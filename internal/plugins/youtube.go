@@ -3,7 +3,6 @@ package plugins
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"strings"
 
 	command "github.com/SafwanGanz/Sonicos/internal/commands"
@@ -58,8 +57,7 @@ func directDownloadPreset(ctx context.Context, args []string, preset string, rep
 	opt, _ := presetToOption(preset)
 	mf, err := downloadOption(ctx, safeURL, opt)
 	if err != nil {
-		slog.Error("media preset download failed", "preset", preset, "url", safeURL, "error", err)
-		return reply(ctx, command.Reply{Text: fmt.Sprintf("Download failed: %v", err)})
+		return replyDownloadError(ctx, safeURL, err, reply)
 	}
 	defer mf.Close()
 

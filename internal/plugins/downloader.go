@@ -2,8 +2,10 @@ package plugins
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -71,8 +73,7 @@ func downloadValidatedURL(ctx context.Context, message command.Message, safeURL,
 		opt, _ := presetToOption(preset)
 		mf, err := downloadOption(ctx, safeURL, opt)
 		if err != nil {
-			slog.Error("preset download failed", "url", safeURL, "preset", preset, "error", err)
-			return reply(ctx, command.Reply{Text: fmt.Sprintf("Download failed: %v", err)})
+			return replyDownloadError(ctx, safeURL, err, reply)
 		}
 		defer mf.Close()
 		title := hostFallbackTitle(safeURL)
@@ -83,7 +84,7 @@ func downloadValidatedURL(ctx context.Context, message command.Message, safeURL,
 	if isDirectImageURL(safeURL) {
 		mf, err := downloadDirectImage(ctx, safeURL)
 		if err != nil {
-			return reply(ctx, command.Reply{Text: fmt.Sprintf("Download failed: %v", err)})
+			return replyDownloadError(ctx, safeURL, err, reply)
 		}
 		defer mf.Close()
 		title := hostFallbackTitle(safeURL)
@@ -106,7 +107,7 @@ func downloadValidatedURL(ctx context.Context, message command.Message, safeURL,
 	if legacyErr := downloadWithLegacyExtractor(ctx, safeURL, reply); legacyErr == nil {
 		return nil
 	}
-	return reply(ctx, command.Reply{Text: fmt.Sprintf("Download failed: %v", err)})
+	return replyDownloadError(ctx, safeURL, err, reply)
 }
 
 func handleGalleryOrVideoFallback(ctx context.Context, message command.Message, safeURL string, reply command.ReplyFunc) error {
@@ -128,14 +129,14 @@ func handleGalleryOrVideoFallback(ctx context.Context, message command.Message, 
 	if legacyErr := downloadWithLegacyExtractor(ctx, safeURL, reply); legacyErr == nil {
 		return nil
 	}
-	return reply(ctx, command.Reply{Text: fmt.Sprintf("Download failed: %v", gerr)})
+	return replyDownloadError(ctx, safeURL, gerr, reply)
 }
 
 func deliverGalleryMeta(ctx context.Context, message command.Message, safeURL string, gmeta *galleryMeta, reply command.ReplyFunc) error {
 	if len(gmeta.Items) == 1 {
 		files, cleanup, err := downloadGalleryRange(ctx, safeURL, "1")
 		if err != nil {
-			return reply(ctx, command.Reply{Text: fmt.Sprintf("Download failed: %v", err)})
+			return replyDownloadError(ctx, safeURL, err, reply)
 		}
 		defer cleanup()
 		caption := fmt.Sprintf("%s\n📥 via Sonicos", gmeta.Title)
@@ -223,8 +224,7 @@ func handleDownloadPollVote(ctx context.Context, msg command.Message, reply comm
 		files, cleanup, err := downloadGalleryRange(ctx, sess.URL, opt.GalleryRange)
 		uiWG.Wait()
 		if err != nil {
-			slog.Error("gallery poll download failed", "url", sess.URL, "range", opt.GalleryRange, "error", err)
-			return reply(ctx, command.Reply{Text: fmt.Sprintf("Download failed: %v", err)})
+			return replyDownloadError(ctx, sess.URL, err, reply)
 		}
 		defer cleanup()
 
@@ -243,8 +243,7 @@ func handleDownloadPollVote(ctx context.Context, msg command.Message, reply comm
 	mf, err := downloadOption(ctx, sess.URL, opt)
 	uiWG.Wait()
 	if err != nil {
-		slog.Error("poll download failed", "url", sess.URL, "option", opt.Label, "error", err)
-		return reply(ctx, command.Reply{Text: fmt.Sprintf("Download failed: %v", err)})
+		return replyDownloadError(ctx, sess.URL, err, reply)
 	}
 	defer mf.Close()
 
@@ -358,4 +357,98 @@ func downloadWithLegacyExtractor(ctx context.Context, rawURL string, reply comma
 		return lastErr
 	}
 	return fmt.Errorf("no suitable media found")
+}
+
+var extractorPrefixRe = regexp.MustCompile(`^\[[^\]]+\]\s*(?:\S+:\s*)?`)
+
+func replyDownloadError(ctx context.Context, mediaURL string, err error, reply command.ReplyFunc) error {
+	slog.Error("download failed", "url", mediaURL, "error", err)
+	return reply(ctx, command.Reply{Text: fmt.Sprintf("Download failed: %s", summarizeDownloadError(err))})
+}
+
+func summarizeDownloadError(err error) string {
+	if err == nil {
+		return "unknown error"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "connection timed out (site unreachable or blocked)"
+	}
+
+	raw := strings.TrimSpace(err.Error())
+	lower := strings.ToLower(raw)
+
+	switch {
+	case strings.Contains(lower, "requires login cookies"):
+		return "login or cookies required (set COOKIES_FILE or COOKIES_B64)"
+	case strings.Contains(lower, "live streams are not supported"):
+		return "live streams are not supported"
+	case strings.Contains(lower, "file too large") || strings.Contains(lower, "larger than max-filesize") || strings.Contains(lower, "exceed 2 gb"):
+		return "file exceeds the 2 GB WhatsApp limit"
+	case strings.Contains(lower, "selected an audio-only stream"):
+		return "no video stream available for this quality"
+	case strings.Contains(lower, "no downloadable items found") || strings.Contains(lower, "no file downloaded") || strings.Contains(lower, "no media downloaded"):
+		return "no downloadable media found at this link"
+	case strings.Contains(lower, "url did not return an image"):
+		return "URL did not return a valid image"
+	case strings.Contains(lower, "non-public ip") || strings.Contains(lower, "could not resolve host"):
+		return raw
+	case strings.Contains(lower, "timed out") || strings.Contains(lower, "curl: (28)") || strings.Contains(lower, "deadline exceeded"):
+		return "connection timed out (site unreachable or blocked)"
+	case strings.Contains(lower, "certificate") || strings.Contains(lower, "curl: (60)") || strings.Contains(lower, "ssl:"):
+		return "SSL certificate error (site may be blocked on this network)"
+	case strings.Contains(lower, "requested format is not available"):
+		return "requested quality/format is not available for this link"
+	case strings.Contains(lower, "confirm you're not a bot") || strings.Contains(lower, "confirm you’re not a bot") ||
+		strings.Contains(lower, "sign in") || strings.Contains(lower, "login") ||
+		strings.Contains(lower, "cookies") || strings.Contains(lower, "401") || strings.Contains(lower, "403"):
+		if !hasCookiesConfigured() {
+			return "login or cookies required (set COOKIES_FILE or COOKIES_B64)"
+		}
+		return "authentication failed or media is private"
+	case strings.Contains(lower, "429") || strings.Contains(lower, "too many requests") || strings.Contains(lower, "rate limit"):
+		return "rate limited by the site, try again later"
+	case strings.Contains(lower, "unsupported url") || strings.Contains(lower, "no suitable extractor"):
+		return "unsupported link or no downloadable media found"
+	case strings.Contains(lower, "404") || strings.Contains(lower, "not found") || strings.Contains(lower, "unavailable") || strings.Contains(lower, "removed") || strings.Contains(lower, "does not exist"):
+		return "media is unavailable, deleted, or private"
+	}
+
+	lines := strings.Split(raw, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if idx := strings.Index(line, "ERROR:"); idx >= 0 {
+			msg := cleanCLIErrorLine(line[idx+len("ERROR:"):])
+			if msg != "" {
+				return msg
+			}
+		}
+	}
+
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" || line == "... (truncated)" || strings.HasPrefix(line, "[") {
+			continue
+		}
+		if strings.HasPrefix(line, "probe failed:") || strings.HasPrefix(line, "yt-dlp failed:") || strings.HasPrefix(line, "gallery-dl failed:") {
+			if strings.Contains(line, "exit status") {
+				continue
+			}
+		}
+		if msg := cleanCLIErrorLine(line); msg != "" {
+			return msg
+		}
+	}
+	return "unable to download media from this link"
+}
+
+func cleanCLIErrorLine(line string) string {
+	s := strings.TrimSpace(line)
+	s = extractorPrefixRe.ReplaceAllString(s, "")
+	for _, cut := range []string{" (caused by ", " See https://", " See http://", " Use --list-formats"} {
+		if idx := strings.Index(s, cut); idx >= 0 {
+			s = s[:idx]
+		}
+	}
+	s = strings.TrimSpace(strings.TrimRight(s, ".;:"))
+	return truncateRunes(s, 140)
 }
