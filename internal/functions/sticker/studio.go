@@ -114,9 +114,9 @@ func (c *Converter) DubSoundSticker(ctx context.Context, visual, audio command.A
 		animated = visual.Kind == command.MediaVideo ||
 			strings.HasPrefix(strings.ToLower(visual.MIMEType), "image/gif") ||
 			CountWebpAnimFrames(visual.Data) > 1
-		clipMax := min(int(seconds), MaxSoundStickerSeconds)
+		clipMax := min(int(seconds), MaxStickerSeconds)
 		if clipMax < 1 {
-			clipMax = MaxSoundStickerSeconds
+			clipMax = MaxStickerSeconds
 		}
 		webpData, exifOffset, err = c.encodeWebPWithLadder(ctx, visPath, visInfo, animated, clipMax, meta)
 		if err != nil {
@@ -124,7 +124,7 @@ func (c *Converter) DubSoundSticker(ctx context.Context, visual, audio command.A
 		}
 		if animated && CountWebpAnimFrames(webpData) <= 1 {
 			animated = false
-			webpData, exifOffset, err = c.encodeWebPWithLadder(ctx, visPath, visInfo, false, MaxSoundStickerSeconds, meta)
+			webpData, exifOffset, err = c.encodeWebPWithLadder(ctx, visPath, visInfo, false, MaxStickerSeconds, meta)
 			if err != nil {
 				return command.Sticker{}, err
 			}

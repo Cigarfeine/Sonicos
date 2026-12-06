@@ -24,6 +24,10 @@ func Watch(w Watcher) {
 	defaultRegistry.Watch(w)
 }
 
+func RegisterPollHandler(h PollHandler) {
+	defaultRegistry.RegisterPollHandler(h)
+}
+
 func Default() (*Registry, error) {
 	registrationMu.Lock()
 	defer registrationMu.Unlock()

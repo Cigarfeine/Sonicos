@@ -88,6 +88,13 @@ func init() {
 			Handler:     antiStickerFloodCmd,
 		},
 		{
+			Name:        "antiraid",
+			Aliases:     []string{"raidshield"},
+			Category:    "Group (Admins)",
+			Description: "Toggle anti-raid join-flood protection: on or off",
+			Handler:     antiRaidCmd,
+		},
+		{
 			Name:        "shields",
 			Aliases:     []string{"antistatus"},
 			Category:    "Group (Admins)",
@@ -101,6 +108,9 @@ func init() {
 
 func watchBannedStickers(ctx context.Context, msg command.Message, reply command.ReplyFunc) error {
 	if !msg.Group || msg.FromMe || msg.ModerationStore == nil {
+		return nil
+	}
+	if cfg, err := msg.ModerationStore.GetGroupConfig(ctx, msg.Chat); err == nil && !cfg.ModerationEnabled {
 		return nil
 	}
 
@@ -520,7 +530,7 @@ func listBannedStickersCmd(ctx context.Context, msg command.Message, _ []string,
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "🚫 *Blacklisted Stickers (%d)*\n", len(entries))
+	fmt.Fprintf(&b, "*BLACKLISTED STICKERS (%d)*\n%s\n\n", len(entries), helpMenuRule)
 	for i, e := range entries {
 		id := shortHash(e.FileSHA256)
 		if id == "" {
@@ -534,9 +544,9 @@ func listBannedStickersCmd(ctx context.Context, msg command.Message, _ []string,
 		if e.Reason != "" {
 			reason = " — " + e.Reason
 		}
-		fmt.Fprintf(&b, "%d. `%s`%s%s\n", i+1, id, audioNote, reason)
+		fmt.Fprintf(&b, "> %d. `%s`%s%s\n", i+1, id, audioNote, reason)
 	}
-	fmt.Fprintf(&b, "\nUse `%sunbansticker <hash>` to remove an entry.", botPrefix())
+	fmt.Fprintf(&b, "\n_Run `%sunbansticker <hash>` to remove_", botPrefix())
 	return reply(ctx, command.Reply{Text: b.String()})
 }
 
@@ -561,13 +571,13 @@ func warningsCmd(ctx context.Context, msg command.Message, args []string, reply 
 			slog.Error("get warnings", "chat", msg.Chat, "user", uid, "error", err)
 			return reply(ctx, command.Reply{Text: "Couldn't load warnings right now."})
 		}
-		lines = append(lines, fmt.Sprintf("- @%s: %d/%d", uid, count, maxStickerStrikes))
+		lines = append(lines, fmt.Sprintf("> @%s: *%d/%d*", uid, count, maxStickerStrikes))
 		if strings.Contains(t, "@") {
 			mentions = append(mentions, t)
 		}
 	}
 	return reply(ctx, command.Reply{
-		Text:     "Sticker Warnings:\n" + strings.Join(lines, "\n"),
+		Text:     fmt.Sprintf("*STICKER WARNINGS*\n%s\n\n%s", helpMenuRule, strings.Join(lines, "\n")),
 		Mentions: mentions,
 	})
 }
@@ -646,6 +656,10 @@ func antiStickerFloodCmd(ctx context.Context, msg command.Message, args []string
 	return toggleShieldCmd(ctx, msg, args, reply, "anti_sticker_flood", "antistickerflood", "Anti-Sticker-Flood shield")
 }
 
+func antiRaidCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	return toggleShieldCmd(ctx, msg, args, reply, "anti_raid", "antiraid", "Anti-Raid shield")
+}
+
 func toggleShieldCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc, field, cmdName, label string) error {
 	if _, ok, err := requireGroupAdmin(ctx, msg, reply, false); !ok || err != nil {
 		return err
@@ -672,7 +686,7 @@ func toggleShieldCmd(ctx context.Context, msg command.Message, args []string, re
 		slog.Error("set group shield", "field", field, "chat", msg.Chat, "error", err)
 		return reply(ctx, command.Reply{Text: "Couldn't update shield setting."})
 	}
-	return reply(ctx, command.Reply{Text: fmt.Sprintf("🛡️ %s turned %s.", label, state)})
+	return reply(ctx, command.Reply{Text: fmt.Sprintf("*%s* turned *%s*.", label, state)})
 }
 
 func shieldsStatusCmd(ctx context.Context, msg command.Message, _ []string, reply command.ReplyFunc) error {
@@ -688,11 +702,13 @@ func shieldsStatusCmd(ctx context.Context, msg command.Message, _ []string, repl
 	}
 	return reply(ctx, command.Reply{
 		Text: fmt.Sprintf(
-			"🛡️ *Group Shields*\n• Anti-Loud (earrape): *%s* (%.1f dB)\n• Anti-Link: *%s*\n• Anti-Spam (>%d msgs/%ds): *%s*\n• Anti-Sticker-Flood (>%d stickers/%ds): *%s*",
+			"*GROUP SHIELDS*\n%s\n\n> *Anti-Loud:* %s (%.1f dB)\n> *Anti-Link:* %s\n> *Anti-Spam:* %s (>%d msgs/%ds)\n> *Sticker Flood:* %s (>%d stk/%ds)\n> *Anti-Raid:* %s (≥5 joins/10s)\n\n`■ SONICOS · SHIELDS`",
+			helpMenuRule,
 			boolLabel(s.AntiLoud, "ON", "OFF"), s.AntiLoudDB,
 			boolLabel(s.AntiLink, "ON", "OFF"),
-			spamMessageLimit, floodWindowSeconds, boolLabel(s.AntiSpam, "ON", "OFF"),
-			floodStickerLimit, floodWindowSeconds, boolLabel(s.AntiStickerFlood, "ON", "OFF"),
+			boolLabel(s.AntiSpam, "ON", "OFF"), spamMessageLimit, floodWindowSeconds,
+			boolLabel(s.AntiStickerFlood, "ON", "OFF"), floodStickerLimit, floodWindowSeconds,
+			boolLabel(s.AntiRaid, "ON", "OFF"),
 		),
 	})
 }

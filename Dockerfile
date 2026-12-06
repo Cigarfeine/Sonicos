@@ -18,6 +18,7 @@ FROM debian:bookworm-slim
 #  - ffmpeg/ffprobe: sticker, audio and media conversion
 #  - python3 + edge-tts: !tts text-to-speech
 #  - yt-dlp: !mp3/!mp4/!dl media downloads
+#  - gallery-dl: !dl/!ig/!story images, carousels, and Instagram stories
 #  - ca-certificates: outbound TLS (Supabase, WhatsApp, media sites)
 #  - Node.js 22 + bgutil-ytdlp-pot-provider: YouTube PO-token (bot-check bypass)
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -27,7 +28,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip3 install --no-cache-dir --break-system-packages edge-tts yt-dlp bgutil-ytdlp-pot-provider
+RUN pip3 install --no-cache-dir --break-system-packages edge-tts "yt-dlp[default,curl-cffi]" gallery-dl bgutil-ytdlp-pot-provider
 
 # bgutil PO-token provider (script mode) so yt-dlp can bypass YouTube's
 # "Sign in to confirm you're not a bot" on datacenter IPs (Railway).
@@ -45,7 +46,7 @@ ENV DATABASE_URL=file:./data/sonicos.db?_foreign_keys=on&_journal_mode=WAL&_busy
 ENV BOT_PREFIX=!
 ENV WORKERS=8
 ENV QUEUE_SIZE=512
-ENV COMMAND_TIMEOUT=60s
+ENV COMMAND_TIMEOUT=300s
 ENV LOG_LEVEL=info
 ENV FFMPEG_PATH=ffmpeg
 ENV BGUTIL_POT_HOME=/opt/bgutil/server

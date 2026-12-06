@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image"
 	"strings"
 	"sync"
 	"time"
@@ -45,7 +46,66 @@ type ModerationStore interface {
 	GetReactionSticker(ctx context.Context, ownerID, emoji string) (SavedReactionSticker, bool, error)
 	DeleteReactionSticker(ctx context.Context, ownerID, emoji string) (bool, error)
 	ListReactionStickers(ctx context.Context, ownerID string) ([]SavedReactionSticker, error)
+	GetWelcomeSettings(ctx context.Context, groupJID string) (WelcomeSettings, error)
 	SetWelcomeEnabled(ctx context.Context, groupJID string, enabled bool) error
+	SetWelcomeCustomText(ctx context.Context, groupJID, text string) error
+	GetGroupConfig(ctx context.Context, groupJID string) (GroupConfig, error)
+	SetGroupConfigField(ctx context.Context, groupJID, field, value string) error
+	SetWelcomeBackground(ctx context.Context, groupJID, mimeType string, data []byte) error
+	GetWelcomeBackground(ctx context.Context, groupJID string) ([]byte, string, error)
+	ClearWelcomeBackground(ctx context.Context, groupJID string) error
+	RecordActivity(ctx context.Context, groupJID, userJID, displayName string, isSticker bool) error
+	GetTopActivity(ctx context.Context, groupJID string, limit int) ([]ActivityEntry, int, int, error)
+	AddReminder(ctx context.Context, r Reminder) error
+	ListReminders(ctx context.Context, chatJID string) ([]Reminder, error)
+	DeleteReminder(ctx context.Context, chatJID, idPrefix string) (bool, error)
+	PopDueReminders(ctx context.Context, nowUnix int64, limit int) ([]Reminder, error)
+}
+
+type GroupConfig struct {
+	BotEnabled           bool     `json:"bot_enabled"`
+	ModerationEnabled    bool     `json:"moderation_enabled"`
+	AdminOnlyCommands    bool     `json:"admin_only_commands"`
+	DisabledCommands     []string `json:"disabled_commands"`
+	WelcomeTheme         string   `json:"welcome_theme"`
+	WelcomeAutoDeleteSec int      `json:"welcome_auto_delete_sec"`
+	GoodbyeEnabled       bool     `json:"goodbye_enabled"`
+	GoodbyeText          string   `json:"goodbye_text"`
+}
+
+type ActivityEntry struct {
+	UserJID     string `json:"user_jid"`
+	DisplayName string `json:"display_name"`
+	Messages    int    `json:"messages"`
+	Stickers    int    `json:"stickers"`
+	LastSeen    int64  `json:"last_seen"`
+}
+
+type Reminder struct {
+	ID          string `json:"id"`
+	ChatJID     string `json:"chat_jid"`
+	CreatorJID  string `json:"creator_jid"`
+	Text        string `json:"text"`
+	FireAt      int64  `json:"fire_at"`
+	IntervalSec int64  `json:"interval_sec"`
+	CreatedAt   int64  `json:"created_at"`
+}
+
+type ProfileLookup interface {
+	ResolvePublicName(ctx context.Context, groupJID, targetJID, nameHint string) string
+	FetchAvatar(ctx context.Context, groupJID, targetJID string) image.Image
+	FetchGroupIcon(ctx context.Context, groupJID string) image.Image
+}
+
+type WelcomeSettings struct {
+	Enabled    bool   `json:"enabled"`
+	CustomText string `json:"custom_text"`
+}
+
+type WelcomeService interface {
+	SendWelcomePreview(ctx context.Context, groupJID, targetJID, nameHint string) error
+	SendGoodbyePreview(ctx context.Context, groupJID, targetJID, nameHint string) error
+	RenderWelcomePreview(ctx context.Context, groupJID string) ([]byte, error)
 }
 
 type SavedReactionSticker struct {
@@ -61,6 +121,7 @@ type GroupShields struct {
 	AntiLink         bool    `json:"anti_link"`
 	AntiSpam         bool    `json:"anti_spam"`
 	AntiStickerFlood bool    `json:"anti_sticker_flood"`
+	AntiRaid         bool    `json:"anti_raid"`
 }
 
 type StagedMedia struct {
@@ -70,10 +131,16 @@ type StagedMedia struct {
 	Animated bool      `json:"animated,omitempty"`
 }
 
+type PollVote struct {
+	PollMessageID  string
+	SelectedHashes [][]byte
+}
+
 type Message struct {
 	ID                 string
 	Chat               string
 	Sender             string
+	SenderName         string
 	FromMe             bool
 	Text               string
 	Group              bool
@@ -82,12 +149,16 @@ type Message struct {
 	QuotedSender       string
 	QuotedMessageID    string
 	QuotedFromMe       bool
+	QuotedText         string
 	Sticker            *StickerInfo
 	QuotedSticker      *StickerInfo
+	PollVote           *PollVote
 	MediaSource        MediaSource
 	StickerAudioSource MediaSource
 	GroupService       GroupService
 	ModerationStore    ModerationStore
+	WelcomeService     WelcomeService
+	ProfileLookup      ProfileLookup
 }
 
 type MediaKind string
@@ -124,12 +195,18 @@ type Sticker struct {
 
 type ImageReply struct {
 	Data     []byte
+	FilePath string
 	MIMEType string
 	Caption  string
+	Width    uint32
+	Height   uint32
+	Thumb    []byte
+	Mentions []string
 }
 
 type AudioReply struct {
 	Data     []byte
+	FilePath string
 	MIMEType string
 	Seconds  uint32
 	Waveform []byte
@@ -145,12 +222,22 @@ type VideoNoteReply struct {
 }
 
 type VideoReply struct {
-	Data    []byte
-	Thumb   []byte
-	Caption string
-	Seconds uint32
-	Width   uint32
-	Height  uint32
+	Data     []byte
+	FilePath string
+	Thumb    []byte
+	Caption  string
+	Seconds  uint32
+	Width    uint32
+	Height   uint32
+}
+
+type DocumentReply struct {
+	Data     []byte
+	FilePath string
+	MIMEType string
+	FileName string
+	Title    string
+	Caption  string
 }
 
 type StickerReaction struct {
@@ -160,14 +247,25 @@ type StickerReaction struct {
 	TargetFromMe      bool
 }
 
+type PollReply struct {
+	Name            string
+	Options         []string
+	SelectableCount int
+	OnSent          func(messageID string)
+}
+
 type Reply struct {
 	Text            string
 	Mentions        []string
+	Reaction        string
+	RevokeMessageID string
+	Poll            *PollReply
 	Sticker         *Sticker
 	Image           *ImageReply
 	Audio           *AudioReply
 	Video           *VideoReply
 	VideoNote       *VideoNoteReply
+	Document        *DocumentReply
 	StickerReaction *StickerReaction
 }
 
@@ -230,6 +328,8 @@ type Handler func(context.Context, Message, []string, ReplyFunc) error
 
 type Watcher func(context.Context, Message, ReplyFunc) error
 
+type PollHandler func(context.Context, Message, ReplyFunc) error
+
 type ReplyFunc func(context.Context, Reply) error
 
 type Command struct {
@@ -242,9 +342,10 @@ type Command struct {
 }
 
 type Registry struct {
-	mu       sync.RWMutex
-	commands map[string]Command
-	watchers []Watcher
+	mu           sync.RWMutex
+	commands     map[string]Command
+	watchers     []Watcher
+	pollHandlers []PollHandler
 }
 
 func NewRegistry() *Registry {
@@ -265,6 +366,23 @@ func (r *Registry) Watchers() []Watcher {
 	defer r.mu.RUnlock()
 	out := make([]Watcher, len(r.watchers))
 	copy(out, r.watchers)
+	return out
+}
+
+func (r *Registry) RegisterPollHandler(h PollHandler) {
+	if h == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pollHandlers = append(r.pollHandlers, h)
+}
+
+func (r *Registry) PollHandlers() []PollHandler {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]PollHandler, len(r.pollHandlers))
+	copy(out, r.pollHandlers)
 	return out
 }
 

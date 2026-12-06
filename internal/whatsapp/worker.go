@@ -12,12 +12,13 @@ import (
 	"github.com/SafwanGanz/Sonicos/internal/commands"
 	"github.com/SafwanGanz/Sonicos/internal/dispatcher"
 	"github.com/polymorfa/hypermeow/proto/waE2E"
+	"github.com/polymorfa/hypermeow/types"
 	"github.com/polymorfa/hypermeow/types/events"
 )
 
 // processJob wraps processMessage with durable queue accounting when a message
-// queue is configured. The claim is atomic, so a message delivered both via the
-// in-memory channel and via the recovery sweeper is processed exactly once.
+// queue is configured. Live messages are pre-claimed atomically on enqueue via
+// EnqueueAndClaim so duplicate deliveries are dropped without a second DB claim.
 func (b *Bot) processJob(ctx context.Context, evt *events.Message) error {
 	if evt == nil || evt.Message == nil {
 		return nil
@@ -25,7 +26,7 @@ func (b *Bot) processJob(ctx context.Context, evt *events.Message) error {
 	if b.jobProc == nil {
 		return b.processMessage(ctx, evt)
 	}
-	return b.jobProc.Process(ctx, evt)
+	return b.jobProc.ProcessPreClaimed(ctx, evt, 1)
 }
 
 func (b *Bot) rememberSoundSticker(ctx context.Context, chatJID, messageID string, msg *waE2E.Message) {
@@ -119,7 +120,36 @@ func (b *Bot) processMessage(ctx context.Context, evt *events.Message) error {
 	if !ok {
 		return nil
 	}
+	if unwrapped := unwrapMessage(evt.Message, 0); unwrapped != nil && unwrapped.GetPollUpdateMessage() != nil {
+		voteEvt := evt
+		if unwrapped != evt.Message {
+			copied := *evt
+			copied.Message = unwrapped
+			voteEvt = &copied
+		}
+		pollVote, err := b.client.DecryptPollVote(ctx, voteEvt)
+		if err != nil {
+			if b.logger != nil {
+				b.logger.Debug("decrypt poll vote failed", "chat", evt.Info.Chat.String(), "message_id", string(evt.Info.ID), "error", err)
+			}
+			return nil
+		}
+		selected := pollVote.GetSelectedOptions()
+		if len(selected) == 0 {
+			return nil
+		}
+		pollID := unwrapped.GetPollUpdateMessage().GetPollCreationMessageKey().GetID()
+		if pollID == "" {
+			return nil
+		}
+		message.PollVote = &command.PollVote{
+			PollMessageID:  pollID,
+			SelectedHashes: selected,
+		}
+	}
 	message.ModerationStore = b.moderation
+	message.WelcomeService = b.welcomeService
+	message.ProfileLookup = b.welcomeService
 	if b.groups != nil {
 		message.GroupService = b.groups
 	}
@@ -129,12 +159,24 @@ func (b *Bot) processMessage(ctx context.Context, evt *events.Message) error {
 		var outgoing *waE2E.Message
 		var err error
 		switch {
+		case response.Reaction != "":
+			sender := evt.Info.Sender
+			if evt.Info.IsFromMe {
+				sender = types.EmptyJID
+			}
+			outgoing = b.client.BuildReaction(evt.Info.Chat, sender, evt.Info.ID, response.Reaction)
+		case response.RevokeMessageID != "":
+			outgoing = b.client.BuildRevoke(evt.Info.Chat, types.EmptyJID, types.MessageID(response.RevokeMessageID))
+		case response.Poll != nil:
+			outgoing = b.client.BuildPollCreation(response.Poll.Name, response.Poll.Options, response.Poll.SelectableCount)
 		case response.StickerReaction != nil:
 			outgoing, err = b.encodeStickerReaction(ctx, *response.StickerReaction, evt.Info.Chat)
 		case response.Video != nil:
 			outgoing, err = b.encodeVideoReply(ctx, *response.Video, evt)
 		case response.VideoNote != nil:
 			outgoing, err = b.encodeVideoNoteReply(ctx, *response.VideoNote, evt)
+		case response.Document != nil:
+			outgoing, err = b.encodeDocumentReply(ctx, *response.Document, evt)
 		case response.Image != nil:
 			outgoing, err = b.encodeImageReply(ctx, *response.Image, evt)
 		case response.Audio != nil:
@@ -181,6 +223,9 @@ func (b *Bot) processMessage(ctx context.Context, evt *events.Message) error {
 			} else {
 				b.logger.Debug("WhatsApp reply timing", attrs...)
 			}
+		}
+		if response.Poll != nil && response.Poll.OnSent != nil && resp != nil {
+			response.Poll.OnSent(string(resp.ID))
 		}
 		b.rememberSoundSticker(ctx, evt.Info.Chat.String(), string(resp.ID), sent)
 		return nil

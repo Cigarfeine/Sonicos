@@ -41,26 +41,37 @@ func (p *Processor) laneFor(chatJID string) *sync.Mutex {
 	return &p.lanes[h.Sum32()%laneCount]
 }
 
-// Process claims and processes one message (live path). It returns nil when the
-// job was not claimable (duplicate/already in flight).
+// Process claims and processes one message (live/fallback path). It returns nil
+// when the job was not claimable (duplicate/already in flight).
 func (p *Processor) Process(ctx context.Context, evt *events.Message) error {
 	chatJID := evt.Info.Chat.String()
 	messageID := string(evt.Info.ID)
 
 	lane := p.laneFor(chatJID)
 	lane.Lock()
-	defer lane.Unlock()
 
 	claimCtx, claimCancel := context.WithTimeout(ctx, 5*time.Second)
 	attempts, claimed, err := p.q.Claim(claimCtx, chatJID, messageID)
 	claimCancel()
-	if err != nil {
+	if err != nil || !claimed {
+		lane.Unlock()
 		return err
 	}
-	if !claimed {
-		return nil
+	return p.runLocked(ctx, lane, chatJID, messageID, evt, attempts)
+}
+
+// ProcessPreClaimed processes an inbound message that was already inserted and
+// claimed in one round-trip by EnqueueAndClaim.
+func (p *Processor) ProcessPreClaimed(ctx context.Context, evt *events.Message, attempts int) error {
+	if attempts <= 0 {
+		attempts = 1
 	}
-	return p.run(ctx, chatJID, messageID, evt, attempts)
+	chatJID := evt.Info.Chat.String()
+	messageID := string(evt.Info.ID)
+
+	lane := p.laneFor(chatJID)
+	lane.Lock()
+	return p.runLocked(ctx, lane, chatJID, messageID, evt, attempts)
 }
 
 // ProcessClaimed processes a job that has already been claimed (recovery path).
@@ -71,12 +82,12 @@ func (p *Processor) ProcessClaimed(ctx context.Context, job Job) error {
 	}
 	lane := p.laneFor(job.ChatJID)
 	lane.Lock()
-	defer lane.Unlock()
-	return p.run(ctx, job.ChatJID, job.MessageID, evt, job.Attempts)
+	return p.runLocked(ctx, lane, job.ChatJID, job.MessageID, evt, job.Attempts)
 }
 
-// run executes the handler and records success or a bounded retry.
-func (p *Processor) run(ctx context.Context, chatJID, messageID string, evt *events.Message, attempts int) error {
+// runLocked executes the handler under lane (unlocking lane as soon as handler
+// completes) and then records success or bounded retry in the database.
+func (p *Processor) runLocked(ctx context.Context, lane *sync.Mutex, chatJID, messageID string, evt *events.Message, attempts int) error {
 	completed := false
 	var processErr error
 	defer func() {
@@ -90,7 +101,11 @@ func (p *Processor) run(ctx context.Context, chatJID, messageID string, evt *eve
 		}
 	}()
 
-	if processErr = p.handler(ctx, evt); processErr != nil {
+	func() {
+		defer lane.Unlock()
+		processErr = p.handler(ctx, evt)
+	}()
+	if processErr != nil {
 		return processErr
 	}
 	completeCtx, completeCancel := context.WithTimeout(ctx, 5*time.Second)

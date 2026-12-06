@@ -51,15 +51,13 @@ func ping(ctx context.Context, msg command.Message, _ []string, reply command.Re
 	runtime.ReadMemStats(&m)
 
 	var b strings.Builder
-	b.WriteString("🏓 *Pong!*\n")
-	fmt.Fprintf(&b, "⏱ Latency: %dms\n", latency.Milliseconds())
-	fmt.Fprintf(&b, "🖥 Host: %s\n", host)
-	fmt.Fprintf(&b, "💻 OS: %s/%s (%s)\n", runtime.GOOS, runtime.GOARCH, runtime.Version())
-	fmt.Fprintf(&b, "⏳ Uptime: %s\n", time.Since(processStart).Truncate(time.Second))
-	fmt.Fprintf(&b, "📊 Memory: %.1f MB heap / %.1f MB sys\n", float64(m.HeapAlloc)/1e6, float64(m.Sys)/1e6)
-	fmt.Fprintf(&b, "🧵 Goroutines: %d\n", runtime.NumGoroutine())
-	fmt.Fprintf(&b, "⚙️ CPU: %d cores\n", runtime.NumCPU())
-	fmt.Fprintf(&b, "🗄 DB: %s\n", dbDriver)
+	b.WriteString("*SONICOS // LIVE STATUS*\n")
+	b.WriteString(helpMenuRule + "\n\n")
+	fmt.Fprintf(&b, "> *Latency:* %dms  ·  *Uptime:* %s\n", latency.Milliseconds(), formatDurationShort(time.Since(processStart)))
+	fmt.Fprintf(&b, "> *Host:* %s  ·  *OS:* %s/%s  ·  *DB:* %s\n", host, runtime.GOOS, runtime.GOARCH, dbDriver)
+	fmt.Fprintf(&b, "> *Memory:* %.1f MB / %.1f MB  ·  *CPU:* %d cores  ·  *Goroutines:* %d\n\n",
+		float64(m.HeapAlloc)/1e6, float64(m.Sys)/1e6, runtime.NumCPU(), runtime.NumGoroutine())
+	b.WriteString("`■ SONICOS`")
 
 	return reply(ctx, command.Reply{Text: b.String()})
 }

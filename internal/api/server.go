@@ -55,6 +55,7 @@ type Server struct {
 	bot            BotClient
 	registry       *command.Registry
 	modStore       command.ModerationStore
+	welcomeSvc     command.WelcomeService
 	audit          *audit.Logger
 	logger         *slog.Logger
 	authPassword   string
@@ -182,7 +183,7 @@ type groupPatchRequest struct {
 	WelcomeEnabled    *bool    `json:"welcome_enabled,omitempty"`
 	ModerationEnabled *bool    `json:"moderation_enabled,omitempty"`
 	AdminOnlyCommands *bool    `json:"admin_only_commands,omitempty"`
-	WelcomeMessage    string   `json:"welcome_message,omitempty"`
+	WelcomeMessage    *string  `json:"welcome_message,omitempty"`
 	DisabledCommands  []string `json:"disabled_commands,omitempty"`
 }
 
@@ -625,6 +626,12 @@ func (s *Server) SetStorageInfo(dbDriver, modBackend string, persistent bool, pl
 	}
 	s.storagePersistent = persistent
 	s.cloudPlatform = platform
+	s.mu.Unlock()
+}
+
+func (s *Server) SetWelcomeService(svc command.WelcomeService) {
+	s.mu.Lock()
+	s.welcomeSvc = svc
 	s.mu.Unlock()
 }
 
@@ -1089,23 +1096,72 @@ func (s *Server) handleCommandPatch(w http.ResponseWriter, r *http.Request) {
 	s.json(w, http.StatusOK, map[string]string{"ok": "true"})
 }
 
+func (s *Server) userNamesByJID() map[string]string {
+	users := s.bot.ListUsers()
+	out := make(map[string]string, len(users))
+	for _, u := range users {
+		if name := strings.TrimSpace(u.Name); name != "" {
+			out[u.JID] = name
+		}
+	}
+	return out
+}
+
+func (s *Server) buildGroupResponse(ctx context.Context, g whatsapp.GroupInfo, userNames map[string]string) groupResponse {
+	resp := groupResponse{
+		ID:                g.JID,
+		Name:              g.Name,
+		Members:           len(g.Participants),
+		BotEnabled:        true,
+		ModerationEnabled: true,
+		DisabledCommands:  make([]string, 0),
+		Admins:            make([]groupAdmin, 0),
+	}
+	if s.modStore != nil {
+		if ws, err := s.modStore.GetWelcomeSettings(ctx, g.JID); err == nil {
+			resp.WelcomeEnabled = ws.Enabled
+			resp.WelcomeMessage = ws.CustomText
+		}
+		if cfg, err := s.modStore.GetGroupConfig(ctx, g.JID); err == nil {
+			resp.BotEnabled = cfg.BotEnabled
+			resp.ModerationEnabled = cfg.ModerationEnabled
+			resp.AdminOnlyCommands = cfg.AdminOnlyCommands
+			if len(cfg.DisabledCommands) > 0 {
+				resp.DisabledCommands = append(resp.DisabledCommands, cfg.DisabledCommands...)
+			}
+		}
+	}
+	for _, p := range g.Participants {
+		if !p.IsAdmin {
+			continue
+		}
+		name := userNames[p.JID]
+		if name == "" {
+			name = strings.Split(p.JID, "@")[0]
+		}
+		resp.Admins = append(resp.Admins, groupAdmin{JID: p.JID, Name: name})
+	}
+	return resp
+}
+
+func boolFieldVal(v bool) string {
+	if v {
+		return "1"
+	}
+	return "0"
+}
+
 func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		s.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	ctx := r.Context()
 	groups := s.bot.ListGroups()
+	userNames := s.userNamesByJID()
 	out := make([]groupResponse, 0, len(groups))
 	for _, g := range groups {
-		out = append(out, groupResponse{
-			ID:                g.JID,
-			Name:              g.Name,
-			Members:           len(g.Participants),
-			BotEnabled:        true,
-			WelcomeEnabled:    false,
-			ModerationEnabled: false,
-			AdminOnlyCommands: false,
-		})
+		out = append(out, s.buildGroupResponse(ctx, g, userNames))
 	}
 	s.json(w, http.StatusOK, out)
 }
@@ -1116,6 +1172,36 @@ func (s *Server) handleGroup(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "group id required")
 		return
 	}
+	ctx := r.Context()
+	if strings.HasSuffix(id, "/welcome-preview") {
+		if r.Method != http.MethodGet {
+			s.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		groupID := strings.TrimSuffix(id, "/welcome-preview")
+		if groupID == "" || strings.Contains(groupID, "/") {
+			s.writeError(w, http.StatusBadRequest, "group id required")
+			return
+		}
+		s.mu.RLock()
+		welcomeSvc := s.welcomeSvc
+		s.mu.RUnlock()
+		if welcomeSvc == nil {
+			s.writeError(w, http.StatusServiceUnavailable, "welcome preview service unavailable")
+			return
+		}
+		data, err := welcomeSvc.RenderWelcomePreview(ctx, groupID)
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, "failed to render welcome preview")
+			return
+		}
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+		return
+	}
+
 	switch r.Method {
 	case http.MethodGet:
 		g := s.bot.GetGroup(id)
@@ -1123,21 +1209,68 @@ func (s *Server) handleGroup(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, http.StatusNotFound, "group not found")
 			return
 		}
-		resp := groupResponse{
-			ID:                g.JID,
-			Name:              g.Name,
-			Members:           len(g.Participants),
-			BotEnabled:        true,
-			WelcomeEnabled:    false,
-			ModerationEnabled: false,
-			AdminOnlyCommands: false,
-		}
-		s.json(w, http.StatusOK, resp)
+		s.json(w, http.StatusOK, s.buildGroupResponse(ctx, *g, s.userNamesByJID()))
 	case http.MethodPatch:
 		var req groupPatchRequest
 		if err := s.readJSON(w, r, &req); err != nil {
 			s.writeError(w, http.StatusBadRequest, "invalid JSON")
 			return
+		}
+		if s.modStore != nil {
+			if req.BotEnabled != nil {
+				if err := s.modStore.SetGroupConfigField(ctx, id, "bot_enabled", boolFieldVal(*req.BotEnabled)); err != nil {
+					s.writeError(w, http.StatusInternalServerError, "failed to update bot enabled setting")
+					return
+				}
+			}
+			if req.ModerationEnabled != nil {
+				if err := s.modStore.SetGroupConfigField(ctx, id, "mod_enabled", boolFieldVal(*req.ModerationEnabled)); err != nil {
+					s.writeError(w, http.StatusInternalServerError, "failed to update moderation setting")
+					return
+				}
+			}
+			if req.AdminOnlyCommands != nil {
+				if err := s.modStore.SetGroupConfigField(ctx, id, "admin_only_commands", boolFieldVal(*req.AdminOnlyCommands)); err != nil {
+					s.writeError(w, http.StatusInternalServerError, "failed to update admin-only command setting")
+					return
+				}
+			}
+			if req.DisabledCommands != nil {
+				seen := make(map[string]struct{}, len(req.DisabledCommands))
+				clean := make([]string, 0, len(req.DisabledCommands))
+				for _, cmdName := range req.DisabledCommands {
+					n := strings.ToLower(strings.TrimSpace(cmdName))
+					if n == "" {
+						continue
+					}
+					if _, dup := seen[n]; dup {
+						continue
+					}
+					seen[n] = struct{}{}
+					clean = append(clean, n)
+				}
+				raw, err := json.Marshal(clean)
+				if err != nil {
+					s.writeError(w, http.StatusInternalServerError, "failed to encode disabled commands")
+					return
+				}
+				if err := s.modStore.SetGroupConfigField(ctx, id, "disabled_commands", string(raw)); err != nil {
+					s.writeError(w, http.StatusInternalServerError, "failed to update disabled commands")
+					return
+				}
+			}
+			if req.WelcomeEnabled != nil {
+				if err := s.modStore.SetWelcomeEnabled(ctx, id, *req.WelcomeEnabled); err != nil {
+					s.writeError(w, http.StatusInternalServerError, "failed to update welcome setting")
+					return
+				}
+			}
+			if req.WelcomeMessage != nil {
+				if err := s.modStore.SetWelcomeCustomText(ctx, id, strings.TrimSpace(*req.WelcomeMessage)); err != nil {
+					s.writeError(w, http.StatusInternalServerError, "failed to update welcome message")
+					return
+				}
+			}
 		}
 		s.broadcast("group", map[string]string{"id": id, "action": "updated"})
 		s.addModEvent("dashboard", "group_updated", "group "+id)

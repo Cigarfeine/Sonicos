@@ -1,40 +1,42 @@
 package plugins
 
-	import (
-		"context"
-		"fmt"
-		"os"
-		"sort"
-		"strings"
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"runtime"
+	"sort"
+	"strings"
+	"time"
 
-		command "github.com/SafwanGanz/Sonicos/internal/commands"
-	)
+	command "github.com/SafwanGanz/Sonicos/internal/commands"
+	"github.com/SafwanGanz/Sonicos/internal/config"
+	"github.com/SafwanGanz/Sonicos/internal/functions/welcomecard"
+)
 
 func init() {
 	command.Register(command.Command{
 		Name:        "help",
 		Aliases:     []string{"menu", "commands"},
 		Category:    "General",
-		Description: "Show this categorized command menu",
+		Description: "Show the command menu or inspect a category/command: !help [category|command]",
 		Handler:     help,
 	})
 }
 
-const menuRule = "━━━━━━━━━━━━━━━━━━"
-
 type menuSection struct {
-	id    string
-	icon  string
-	title string
+	id      string
+	title   string
+	aliases []string
 }
 
 var menuSections = []menuSection{
-	{"core", "⚡", "CORE"},
-	{"sticker", "🎨", "STICKER ENGINE"},
-	{"group", "👥", "GROUP"},
-	{"admin", "🛡️", "ADMIN & SECURITY"},
-	{"moderation", "🔰", "MODERATION"},
-	{"download", "📡", "DOWNLOAD ENGINE"},
+	{id: "core", title: "Core", aliases: []string{"general", "system", "info"}},
+	{id: "sticker", title: "Media & Stickers", aliases: []string{"stickers", "media", "studio", "voice"}},
+	{id: "download", title: "Downloads", aliases: []string{"dl", "downloader", "downloads"}},
+	{id: "group", title: "Group", aliases: []string{"members", "community"}},
+	{id: "admin", title: "Admin & Settings", aliases: []string{"admins", "settings", "manage"}},
+	{id: "moderation", title: "Moderation & Shields", aliases: []string{"mod", "shields", "security"}},
 }
 
 var moderationCommands = map[string]bool{
@@ -47,69 +49,77 @@ var moderationCommands = map[string]bool{
 	"antilink":         true,
 	"antispam":         true,
 	"antistickerflood": true,
+	"antiraid":         true,
 	"shields":          true,
 }
 
 var shortDesc = map[string]string{
-	"help":             "Show this command index",
-	"ping":             "Live status & latency",
-	"sticker":          "Image or video to sticker",
+	"help":             "Menu & command guides",
+	"ping":             "Latency, host & memory",
+	"git":              "Website, main repo & QR banner",
+	"sticker":          "Photo, GIF or video to sticker",
 	"stdio":            "Audio or video to sound sticker",
-	"dub":              "Merge media with audio into a sound sticker",
-	"steal":            "Rebrand a replied sticker",
+	"dub":              "Merge media + audio into sticker",
+	"steal":            "Rebrand a sticker pack",
 	"toimg":            "Sticker to PNG image",
 	"tomp4":            "Animated sticker to MP4",
-	"toaudio":          "Extract audio from sticker or video",
-	"ptv":              "Media to circular video note",
-	"sreact":           "Sticker reaction library",
-	"tts":              "Text to speech",
-	"groupinfo":        "Group metadata & settings",
-	"admins":           "List and mention admins",
-	"add":              "Add members by number",
+	"toaudio":          "Extract MP3/audio from media",
+	"ptv":              "Video to circular video note",
+	"sreact":           "Sticker reaction bindings",
+	"tts":              "Text to voice note",
+	"stream":           "Play audio or TTS in voice call",
+	"end":              "Leave active voice call",
+	"groupinfo":        "Group dossier banner & info",
+	"admins":           "List & mention group admins",
+	"q":                "Message to editorial quote card",
+	"top":              "Activity leaderboard card",
+	"remind":           "Schedule timed or recurring reminder",
+	"reminders":        "List active reminders",
+	"add":              "Add members by phone number",
 	"addmode":          "Set who can add members",
-	"approval":         "Toggle join approval",
-	"approve":          "Approve join requests",
+	"approval":         "Toggle join approval mode",
+	"approve":          "Approve pending join requests",
 	"del":              "Delete quoted message",
-	"demote":           "Demote admins to member",
-	"ephemeral":        "Set disappearing messages",
-	"hidetag":          "Mention all without tags",
-	"kick":             "Remove members",
-	"leave":            "Bot leaves the group",
-	"link":             "Get invite link",
-	"lock":             "Lock group info to admins",
-	"mute":             "Restrict messaging to admins",
-	"promote":          "Promote members to admin",
-	"reject":           "Reject join requests",
-	"requests":         "List join requests",
-	"revokelink":       "Reset invite link",
+	"demote":           "Demote admin to member",
+	"ephemeral":        "Set disappearing timer",
+	"goodbye":          "Farewell message & preview",
+	"hidetag":          "Mention all without visible tags",
+	"kick":             "Remove member from group",
+	"leave":            "Bot leaves this group",
+	"link":             "Get group invite link",
+	"lock":             "Lock group edits to admins",
+	"mute":             "Restrict chat to admins only",
+	"promote":          "Promote member to admin",
+	"reject":           "Reject pending join requests",
+	"requests":         "List pending join requests",
+	"revokelink":       "Reset group invite link",
 	"setdesc":          "Change group description",
 	"setname":          "Change group name",
-	"setpp":            "Set group photo",
-	"tagall":           "Mention all members",
-	"unlock":           "Unlock group info",
-	"unmute":           "Allow all to message",
-	"welcome":          "Toggle welcome messages",
+	"setpp":            "Change group profile photo",
+	"tagall":           "Mention everyone in chat",
+	"unlock":           "Allow all to edit group info",
+	"unmute":           "Allow all members to message",
+	"welcome":          "Welcome card, theme & backdrop",
 	"bansticker":       "Blacklist a sticker",
-	"unbansticker":     "Remove sticker blacklist",
+	"unbansticker":     "Remove sticker from blacklist",
 	"bannedstickers":   "List blacklisted stickers",
-	"warnings":         "Check warning count",
-	"resetwarns":       "Reset warnings to 0",
-	"antiloud":         "Guard against loud audio",
-	"antilink":         "Toggle link blocking",
-	"antispam":         "Toggle flood protection",
-	"antistickerflood": "Toggle sticker flood guard",
-	"shields":          "Show moderation shields",
-	"dl":               "Download from supported sites",
-	"ig":               "Download Instagram media",
-	"mp4":              "YouTube video to MP4",
-	"mp3":              "YouTube audio to MP3",
+	"warnings":         "Check user warning count",
+	"resetwarns":       "Clear user warning count",
+	"antiloud":         "Guard against earrape audio",
+	"antilink":         "Block external links",
+	"antispam":         "Stop rapid message spam",
+	"antistickerflood": "Stop sticker floods",
+	"antiraid":         "Auto-lock against join raids",
+	"shields":          "Show active group shields",
+	"dl":               "Universal media downloader",
+	"ig":               "Instagram posts, reels & carousels",
+	"story":            "Instagram stories by user/link",
+	"mp4":              "Download video from URL",
+	"mp3":              "Download audio from URL",
 }
 
 func sectionFor(cmd command.Command) string {
 	cat := strings.TrimSpace(cmd.Category)
-	if cat == "" {
-		cat = "General"
-	}
 	switch cat {
 	case "General":
 		return "core"
@@ -128,6 +138,24 @@ func sectionFor(cmd command.Command) string {
 	return "core"
 }
 
+func findSectionByQuery(query string) (menuSection, bool) {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return menuSection{}, false
+	}
+	for _, sec := range menuSections {
+		if strings.EqualFold(sec.id, q) || strings.EqualFold(sec.title, q) {
+			return sec, true
+		}
+		for _, a := range sec.aliases {
+			if a == q {
+				return sec, true
+			}
+		}
+	}
+	return menuSection{}, false
+}
+
 func menuDescription(cmd command.Command) string {
 	if d, ok := shortDesc[cmd.Name]; ok && d != "" {
 		return d
@@ -142,18 +170,8 @@ func menuDescription(cmd command.Command) string {
 	return d
 }
 
-func help(ctx context.Context, _ command.Message, _ []string, reply command.ReplyFunc) error {
-	registry, err := command.Default()
-	if err != nil {
-		return err
-	}
-	prefix := strings.TrimSpace(os.Getenv("BOT_PREFIX"))
-	if prefix == "" {
-		prefix = "!"
-	}
-
-	commands := registry.Commands()
-	grouped := make(map[string][]command.Command)
+func groupRegisteredCommands(commands []command.Command) map[string][]command.Command {
+	grouped := make(map[string][]command.Command, len(menuSections))
 	for _, cmd := range commands {
 		id := sectionFor(cmd)
 		grouped[id] = append(grouped[id], cmd)
@@ -163,41 +181,163 @@ func help(ctx context.Context, _ command.Message, _ []string, reply command.Repl
 			return grouped[id][i].Name < grouped[id][j].Name
 		})
 	}
+	return grouped
+}
+
+func helpSessionStats(ctx context.Context, msg command.Message) (requester, hostLabel string, ramMB float64, uptimeStr string) {
+	requester = strings.TrimSpace(msg.SenderName)
+	if (requester == "" || requester == "New Member") && msg.ProfileLookup != nil && msg.Sender != "" {
+		if resolved := strings.TrimSpace(msg.ProfileLookup.ResolvePublicName(ctx, msg.Chat, msg.Sender, requester)); resolved != "" && resolved != "New Member" {
+			requester = resolved
+		}
+	}
+	if requester == "" || requester == "New Member" {
+		if u := jidUser(msg.Sender); u != "" {
+			requester = "@" + u
+		} else {
+			requester = "Member"
+		}
+	}
+
+	platform, _, _ := config.Cloud()
+	osName := runtime.GOOS
+	if len(osName) > 0 {
+		osName = strings.ToUpper(osName[:1]) + osName[1:]
+	}
+	if platform != "" {
+		hostLabel = fmt.Sprintf("%s (%s)", osName, platform)
+	} else {
+		hostLabel = osName
+	}
+
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	ramMB = float64(mem.Alloc) / 1e6
+
+	uptime := time.Since(processStart)
+	if uptime < time.Second {
+		uptime = time.Second
+	}
+	uptimeStr = formatDurationShort(uptime)
+	return requester, hostLabel, ramMB, uptimeStr
+}
+
+const helpMenuRule = "━━━━━━━━━━━━━━━━━━━━━"
+
+func help(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	registry, err := command.Default()
+	if err != nil {
+		return err
+	}
+	prefix := botPrefix()
+	commands := registry.Commands()
+	grouped := groupRegisteredCommands(commands)
+
+	if len(args) > 0 {
+		rawQuery := strings.Join(args, " ")
+		if sec, ok := findSectionByQuery(rawQuery); ok {
+			return reply(ctx, command.Reply{Text: buildCategoryHelpText(prefix, sec, grouped[sec.id])})
+		}
+		cmdKey := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(args[0])), strings.ToLower(prefix))
+		if cmd, ok := registry.Lookup(cmdKey); ok {
+			return reply(ctx, command.Reply{Text: buildCommandDetailText(prefix, cmd)})
+		}
+		return reply(ctx, command.Reply{
+			Text: fmt.Sprintf("No category or command matching %q.\n\nAvailable sections: `core`, `sticker`, `download`, `group`, `admin`, `mod`\nOr run `%shelp` for the full menu.", rawQuery, prefix),
+		})
+	}
+
+	requester, hostLabel, ramMB, uptimeStr := helpSessionStats(ctx, msg)
 
 	var out strings.Builder
 	out.WriteString("*SONICOS // COMMAND INDEX*\n")
-	out.WriteString(menuRule + "\n")
-	fmt.Fprintf(&out, "PREFIX %s • TOTAL %d\n", prefix, len(commands))
+	out.WriteString(helpMenuRule + "\n\n")
+	out.WriteString("── *Session Info* ──\n")
+	fmt.Fprintf(&out, "> *User:* %s  ·  *Host:* %s\n", requester, hostLabel)
+	fmt.Fprintf(&out, "> *RAM:* %.0f MB  ·  *Uptime:* %s  ·  *Commands:* %d\n", ramMB, uptimeStr, len(commands))
 
+	var catNames []string
 	for _, sec := range menuSections {
 		cmds := grouped[sec.id]
 		if len(cmds) == 0 {
 			continue
 		}
-		out.WriteString("\n")
-		fmt.Fprintf(&out, "%s *%s*\n", sec.icon, sec.title)
+		catNames = append(catNames, sec.title)
+		fmt.Fprintf(&out, "\n── *%s* ──\n", sec.title)
 		for _, cmd := range cmds {
-			tokens := make([]string, 0, 1+len(cmd.Aliases))
-			tokens = append(tokens, prefix+cmd.Name)
-			for _, a := range cmd.Aliases {
-				tokens = append(tokens, prefix+a)
-			}
-			fmt.Fprintf(&out, "› %s — _%s_\n", strings.Join(tokens, " · "), menuDescription(cmd))
+			fmt.Fprintf(&out, "`%s%s` — %s\n", prefix, cmd.Name, menuDescription(cmd))
 		}
 	}
 
-	out.WriteString("\n" + menuRule + "\n")
-	out.WriteString("SONICOS / WHATSAPP BOT\n\n")
-	out.WriteString("TIP: Reply to media when required.\n")
-	out.WriteString("NOTE: Admin commands require appropriate permissions.")
+	fmt.Fprintf(&out, "\n`■ SONICOS · %d COMMANDS · PREFIX %s`  ·  _Tip: `%shelp <category|cmd>` for aliases_", len(commands), prefix, prefix)
+	caption := out.String()
 
-	imgData, imgErr := os.ReadFile("assets/menu.jpg")
-	if imgErr == nil && len(imgData) > 0 {
-		return reply(ctx, command.Reply{Image: &command.ImageReply{
-			Data:     imgData,
-			MIMEType: "image/jpeg",
-			Caption:  out.String(),
-		}})
+	themeMode := "dark"
+	if msg.Group && msg.ModerationStore != nil {
+		if cfg, err := msg.ModerationStore.GetGroupConfig(ctx, msg.Chat); err == nil && cfg.WelcomeTheme != "" {
+			themeMode = cfg.WelcomeTheme
+		}
 	}
-	return reply(ctx, command.Reply{Text: out.String()})
+
+	jpegData, thumbData, w, h, renderErr := welcomecard.GenerateHelpCardJPEG(welcomecard.HelpCardOptions{
+		Title:         "Sonicos",
+		Prefix:        prefix,
+		CommandCount:  len(commands),
+		CategoryCount: len(catNames),
+		Uptime:        uptimeStr,
+		Categories:    catNames,
+		RequestedBy:   requester,
+		ThemeMode:     themeMode,
+	})
+	if renderErr == nil && len(jpegData) > 0 {
+		return reply(ctx, command.Reply{
+			Image: &command.ImageReply{
+				Data:     jpegData,
+				Thumb:    thumbData,
+				MIMEType: "image/jpeg",
+				Width:    uint32(w),
+				Height:   uint32(h),
+				Caption:  caption,
+			},
+		})
+	} else if renderErr != nil {
+		slog.Warn("render help banner failed, falling back to text", "error", renderErr)
+	}
+
+	return reply(ctx, command.Reply{Text: caption})
+}
+
+func buildCategoryHelpText(prefix string, sec menuSection, cmds []command.Command) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "*Sonicos* — _%s (%d commands)_\n\n", sec.title, len(cmds))
+	for _, cmd := range cmds {
+		tokens := make([]string, 0, 1+len(cmd.Aliases))
+		tokens = append(tokens, "`"+prefix+cmd.Name+"`")
+		for _, a := range cmd.Aliases {
+			tokens = append(tokens, "`"+prefix+a+"`")
+		}
+		fmt.Fprintf(&b, "── %s ──\n", strings.Join(tokens, " · "))
+		fmt.Fprintf(&b, "> %s\n", strings.TrimSpace(cmd.Description))
+	}
+	fmt.Fprintf(&b, "\n`■ SONICOS · %s`  ·  _Run `%shelp <cmd>` for details_", strings.ToUpper(sec.title), prefix)
+	return b.String()
+}
+
+func buildCommandDetailText(prefix string, cmd command.Command) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "*%s%s*\n\n", prefix, cmd.Name)
+	b.WriteString("── *Details* ──\n")
+	if sec, ok := findSectionByQuery(sectionFor(cmd)); ok {
+		fmt.Fprintf(&b, "> *Section:* %s\n", sec.title)
+	}
+	if len(cmd.Aliases) > 0 {
+		aliases := make([]string, 0, len(cmd.Aliases))
+		for _, a := range cmd.Aliases {
+			aliases = append(aliases, "`"+prefix+a+"`")
+		}
+		fmt.Fprintf(&b, "> *Aliases:* %s\n", strings.Join(aliases, ", "))
+	}
+	fmt.Fprintf(&b, "> *Guide:* %s\n", strings.TrimSpace(cmd.Description))
+	b.WriteString("\n`■ SONICOS · COMMAND GUIDE`")
+	return b.String()
 }

@@ -14,7 +14,11 @@ import (
 	"github.com/SafwanGanz/Sonicos/internal/functions/media"
 )
 
-const maxFileSize = 25 << 20
+const (
+	maxFileSize        = 2 << 30  // 2 GiB (WhatsApp document limit)
+	maxInlineMediaSize = 64 << 20 // 64 MiB (safe WhatsApp playable inline video/audio limit)
+	maxRAMReadSize     = 16 << 20 // 16 MiB (populate Data in memory only for small files)
+)
 
 // potProviderArgs returns yt-dlp args that enable the bgutil PO-token provider
 // when BGUTIL_POT_HOME is set (Docker/Railway). It is a no-op locally, so
@@ -38,7 +42,7 @@ func videoFormatArgs() []string {
 		"--merge-output-format", "mp4",
 		"--recode-video", "mp4",
 		"--postprocessor-args", "ffmpeg:-movflags +faststart -c:v libx264 -profile:v high -level 4.0 -preset fast -c:a aac -b:a 128k",
-		"--max-filesize", "25M",
+		"--max-filesize", "2G",
 	}
 }
 
@@ -67,11 +71,21 @@ func rejectAudioOnly(ctx context.Context, path string, videoRequested bool) erro
 }
 
 // mediaFile is a downloaded, validated, WhatsApp-ready media payload plus its
-// probed metadata.
+// probed metadata. Call Close() after uploading/sending to remove its temp dir.
 type mediaFile struct {
 	Data     []byte
+	Path     string
+	Size     int64
 	MimeType string
 	Info     media.Info
+	cleanup  func()
+}
+
+func (m *mediaFile) Close() {
+	if m != nil && m.cleanup != nil {
+		m.cleanup()
+		m.cleanup = nil
+	}
 }
 
 // downloadMedia downloads mediaURL to a temp file (size-limited), probes it, and
@@ -81,7 +95,6 @@ func downloadMedia(ctx context.Context, dl *downloader.Downloader, mediaURL stri
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(tmpDir)
 
 	var (
 		path     string
@@ -93,48 +106,71 @@ func downloadMedia(ctx context.Context, dl *downloader.Downloader, mediaURL stri
 		path, mimeType, err = downloadToFile(ctx, dl, tmpDir, mediaURL)
 	}
 	if err != nil {
+		_ = os.RemoveAll(tmpDir)
 		return nil, err
 	}
-	return finalizeMedia(ctx, path, mimeType)
+	mf, ferr := finalizeMedia(ctx, path, mimeType)
+	if ferr != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, ferr
+	}
+	mf.cleanup = func() { _ = os.RemoveAll(tmpDir) }
+	return mf, nil
 }
 
-// finalizeMedia probes path, validates/normalizes video, and reads the final
-// bytes into a mediaFile with accurate metadata.
+// finalizeMedia probes path, normalizes video when necessary, and reads the
+// final bytes into a mediaFile with accurate metadata.
 func finalizeMedia(ctx context.Context, path, mimeType string) (*mediaFile, error) {
+	return finalizeMediaChecked(ctx, path, mimeType, false)
+}
+
+func finalizeMediaChecked(ctx context.Context, path, mimeType string, requireVideo bool) (*mediaFile, error) {
 	info, err := media.Probe(ctx, path)
 	if err != nil {
 		return nil, fmt.Errorf("probe failed: %w", err)
 	}
+	if requireVideo && !info.HasVideo {
+		return nil, fmt.Errorf("selected an audio-only stream for a video request")
+	}
 
 	if info.HasVideo {
-		if err := media.ValidateDecode(ctx, path); err != nil {
-			return nil, fmt.Errorf("video validation failed: %w", err)
-		}
 		outPath := filepath.Join(filepath.Dir(path), "normalized.mp4")
-		if err := media.EnsureWhatsAppVideo(ctx, path, outPath); err != nil {
+		finalPath, changed, err := media.EnsureWhatsAppVideoWithInfo(ctx, path, outPath, info)
+		if err != nil {
 			return nil, fmt.Errorf("video normalize failed: %w", err)
 		}
-		path = outPath
+		path = finalPath
 		mimeType = "video/mp4"
-		if probed, perr := media.Probe(ctx, path); perr == nil {
-			info = probed
+		if changed {
+			if probed, perr := media.Probe(ctx, path); perr == nil {
+				info = probed
+			}
 		}
 	}
 
-	data, err := os.ReadFile(path)
+	st, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
-	if len(data) == 0 {
+	size := st.Size()
+	if size == 0 {
 		return nil, fmt.Errorf("downloaded file is empty")
 	}
-	if len(data) > maxFileSize {
-		return nil, fmt.Errorf("file too large (%s)", formatSize(int64(len(data))))
+	if size > maxFileSize {
+		return nil, fmt.Errorf("file too large (%s, max 2 GB)", formatSize(size))
+	}
+
+	var data []byte
+	if size <= maxRAMReadSize {
+		data, err = os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if mimeType == "" {
 		mimeType = mimeFromInfo(info)
 	}
-	return &mediaFile{Data: data, MimeType: mimeType, Info: info}, nil
+	return &mediaFile{Data: data, Path: path, Size: size, MimeType: mimeType, Info: info}, nil
 }
 
 // downloadToFile streams a URL to a file inside dir, enforcing maxFileSize.
@@ -274,11 +310,16 @@ func mimeFromInfo(info media.Info) string {
 }
 
 func truncateOutput(s string) string {
-	lines := strings.Split(s, "\n")
-	if len(lines) > 5 {
-		return strings.Join(lines[:5], "\n") + "\n... (truncated)"
+	var nonEmpty []string
+	for _, line := range strings.Split(s, "\n") {
+		if strings.TrimSpace(line) != "" {
+			nonEmpty = append(nonEmpty, line)
+		}
 	}
-	return s
+	if len(nonEmpty) <= 6 {
+		return strings.Join(nonEmpty, "\n")
+	}
+	return "... (truncated)\n" + strings.Join(nonEmpty[len(nonEmpty)-6:], "\n")
 }
 
 func formatSize(bytes int64) string {

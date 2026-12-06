@@ -47,14 +47,18 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("DATABASE_URL is required (PostgreSQL / Supabase connection string)")
 	}
 	dbDriver := normalizeDriver(env("DATABASE_DRIVER", "pgx"), dbURL)
-	if dbDriver != "pgx" {
-		return Config{}, fmt.Errorf("DATABASE_DRIVER must be pgx (PostgreSQL / Supabase)")
+	if dbDriver != "pgx" && dbDriver != "sqlite3" {
+		return Config{}, fmt.Errorf("DATABASE_DRIVER must be pgx or sqlite3")
 	}
-	normalized, err := normalizePostgresURL(dbURL)
-	if err != nil {
-		return Config{}, fmt.Errorf("invalid Postgres DATABASE_URL: %w", err)
+	var err error
+	if dbDriver == "pgx" {
+		var normalized string
+		normalized, err = normalizePostgresURL(dbURL)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid Postgres DATABASE_URL: %w", err)
+		}
+		dbURL = normalized
 	}
-	dbURL = normalized
 
 	cfg := Config{
 		DatabaseDriver:      dbDriver,
@@ -73,7 +77,7 @@ func Load() (Config, error) {
 		OwnerJIDs:           mergeCSV(splitCSV(os.Getenv("BOT_OWNER_JIDS")), splitCSV(os.Getenv("BOT_OWNER"))),
 	}
 
-	cfg.CommandTimeout, err = envDuration("COMMAND_TIMEOUT", 60*time.Second)
+	cfg.CommandTimeout, err = envDuration("COMMAND_TIMEOUT", 300*time.Second)
 	if err != nil {
 		return Config{}, err
 	}
@@ -94,8 +98,8 @@ func Load() (Config, error) {
 	if cfg.Prefix == "" {
 		return Config{}, fmt.Errorf("BOT_PREFIX cannot be empty")
 	}
-	if cfg.DatabaseDriver != "pgx" {
-		return Config{}, fmt.Errorf("DATABASE_DRIVER must be pgx")
+	if cfg.DatabaseDriver != "pgx" && cfg.DatabaseDriver != "sqlite3" {
+		return Config{}, fmt.Errorf("DATABASE_DRIVER must be pgx or sqlite3")
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, fmt.Errorf("DATABASE_URL cannot be empty")
@@ -134,9 +138,14 @@ func normalizeDriver(driver, dbURL string) string {
 	if strings.HasPrefix(lowerURL, "postgres://") || strings.HasPrefix(lowerURL, "postgresql://") {
 		return "pgx"
 	}
+	if strings.HasPrefix(lowerURL, "file:") {
+		return "sqlite3"
+	}
 	switch strings.ToLower(strings.TrimSpace(driver)) {
 	case "postgres", "postgresql", "pgx":
 		return "pgx"
+	case "sqlite", "sqlite3":
+		return "sqlite3"
 	default:
 		return strings.ToLower(strings.TrimSpace(driver))
 	}

@@ -73,7 +73,9 @@ func Bootstrap(ctx context.Context) (*App, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	bot.EnableFastStore(ctx, db)
+	if cfg.DatabaseDriver == "pgx" {
+		bot.EnableFastStore(ctx, db)
+	}
 
 	q, err := queue.New(ctx, db, cfg.DatabaseDriver, logger)
 	if err != nil {
@@ -117,6 +119,7 @@ func (a *App) buildServer() *http.Server {
 	case cfg.DashboardPassword != "":
 		apiServer := api.NewServer(a.bot, a.registry, a.modStore, a.audit, cfg.DashboardPassword, cfg.CORSAllowedOrigins, a.logger)
 		apiServer.SetStorageInfo(cfg.DatabaseDriver, modBackend, persistent, cfg.CloudPlatform)
+		apiServer.SetWelcomeService(a.bot.WelcomeService())
 		a.bot.SetEventListener(apiServer.HandleBotEvent)
 		a.audit.Record("system", "info", "system", "web-dashboard", "dashboard_started", "success", "", "web onboarding dashboard enabled", map[string]any{"port": cfg.Port})
 		return a.newServer(apiServer.Handler())

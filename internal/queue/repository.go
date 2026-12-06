@@ -2,6 +2,8 @@ package queue
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 
 	"github.com/polymorfa/hypermeow/types/events"
@@ -12,6 +14,18 @@ import (
 // false return means the message was already seen (duplicate) and must not be
 // processed again.
 func (q *Queue) Enqueue(ctx context.Context, evt *events.Message) (bool, error) {
+	return q.enqueue(ctx, evt, false)
+}
+
+// EnqueueAndClaim persists the message directly in the processing state
+// (attempts=1, locked_at=now) in a single SQL statement, returning true if newly
+// inserted or false if already seen. Callers must either execute the job via
+// Processor.ProcessPreClaimed or call ReleaseToPending if handoff fails.
+func (q *Queue) EnqueueAndClaim(ctx context.Context, evt *events.Message) (bool, error) {
+	return q.enqueue(ctx, evt, true)
+}
+
+func (q *Queue) enqueue(ctx context.Context, evt *events.Message, claimNow bool) (bool, error) {
 	if evt == nil || evt.Message == nil || evt.Info.ID == "" {
 		return false, nil
 	}
@@ -20,9 +34,18 @@ func (q *Queue) Enqueue(ctx context.Context, evt *events.Message) (bool, error) 
 		return false, fmt.Errorf("marshal message payload: %w", err)
 	}
 	now := q.now()
+	nowMs := now.UnixMilli()
+	status := "pending"
+	attempts := 0
+	var lockedAt sql.NullInt64
+	if claimNow {
+		status = "processing"
+		attempts = 1
+		lockedAt = sql.NullInt64{Int64: nowMs, Valid: true}
+	}
 	res, err := q.db.ExecContext(ctx, q.rebind(fmt.Sprintf(`
-INSERT INTO %s (chat_jid, message_id, sender_jid, is_from_me, is_group, timestamp_ms, payload, status, attempts, max_attempts, available_at, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)
+INSERT INTO %s (chat_jid, message_id, sender_jid, is_from_me, is_group, timestamp_ms, payload, status, attempts, max_attempts, available_at, locked_at, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (chat_jid, message_id) DO NOTHING`, tableName)),
 		evt.Info.Chat.String(),
 		string(evt.Info.ID),
@@ -31,10 +54,13 @@ ON CONFLICT (chat_jid, message_id) DO NOTHING`, tableName)),
 		boolToInt(evt.Info.IsGroup),
 		evt.Info.Timestamp.UTC().UnixMilli(),
 		payload,
+		status,
+		attempts,
 		DefaultMaxAttempts,
-		now.UnixMilli(),
-		now.UnixMilli(),
-		now.UnixMilli(),
+		nowMs,
+		lockedAt,
+		nowMs,
+		nowMs,
 	)
 	if err != nil {
 		return false, fmt.Errorf("enqueue message job: %w", err)
@@ -46,29 +72,39 @@ ON CONFLICT (chat_jid, message_id) DO NOTHING`, tableName)),
 	return affected > 0, nil
 }
 
+// ReleaseToPending reverts a pre-claimed initial job (attempts=1, status='processing')
+// back to 'pending' so the recovery sweeper can pick it up when worker handoff fails.
+func (q *Queue) ReleaseToPending(ctx context.Context, chatJID, messageID string) error {
+	now := q.now()
+	_, err := q.db.ExecContext(ctx, q.rebind(fmt.Sprintf(`
+UPDATE %s
+SET status = 'pending', attempts = 0, locked_at = NULL, updated_at = ?
+WHERE chat_jid = ? AND message_id = ? AND status = 'processing' AND attempts = 1`, tableName)),
+		now.UnixMilli(), chatJID, messageID)
+	if err != nil {
+		return fmt.Errorf("release pre-claimed message job: %w", err)
+	}
+	return nil
+}
+
 // Claim atomically transitions a pending job into processing and returns the
 // incremented attempt count. It returns claimed=false when the job is not in a
 // claimable state (already processed, already in flight, or not yet available).
-// On PostgreSQL the conditional UPDATE ... RETURNING uses SKIP LOCKED semantics
-// via the row-level lock so concurrent claimers never double-process a job.
+// On PostgreSQL the conditional UPDATE ... RETURNING uses row-level locking so
+// concurrent claimers never double-process a job.
 func (q *Queue) Claim(ctx context.Context, chatJID, messageID string) (attempts int, claimed bool, err error) {
 	now := q.now()
-	res, err := q.db.ExecContext(ctx, q.rebind(fmt.Sprintf(`
+	err = q.db.QueryRowContext(ctx, q.rebind(fmt.Sprintf(`
 UPDATE %s
 SET status = 'processing', attempts = attempts + 1, locked_at = ?, updated_at = ?
-WHERE chat_jid = ? AND message_id = ? AND status = 'pending' AND available_at <= ?`, tableName)),
-		now.UnixMilli(), now.UnixMilli(), chatJID, messageID, now.UnixMilli())
+WHERE chat_jid = ? AND message_id = ? AND status = 'pending' AND available_at <= ?
+RETURNING attempts`, tableName)),
+		now.UnixMilli(), now.UnixMilli(), chatJID, messageID, now.UnixMilli()).Scan(&attempts)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, false, nil
+		}
 		return 0, false, fmt.Errorf("claim message job: %w", err)
-	}
-	affected, _ := res.RowsAffected()
-	if affected == 0 {
-		return 0, false, nil
-	}
-	if err := q.db.QueryRowContext(ctx, q.rebind(fmt.Sprintf(
-		"SELECT attempts FROM %s WHERE chat_jid = ? AND message_id = ?", tableName)),
-		chatJID, messageID).Scan(&attempts); err != nil {
-		return 0, false, fmt.Errorf("read attempts after claim: %w", err)
 	}
 	return attempts, true, nil
 }

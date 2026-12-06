@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -150,6 +151,8 @@ func buildSoundStickerMessage(
 		FileLength:        proto.Uint64(stickerUp.FileLength),
 		MediaKeyTimestamp: proto.Int64(nowSec),
 		IsAnimated:        proto.Bool(sticker.Animated),
+		Width:             proto.Uint32(512),
+		Height:            proto.Uint32(512),
 		ContextInfo:       stickerCtx,
 		StickerSentTS:     proto.Int64(nowMs),
 		IsAvatar:          proto.Bool(false),
@@ -327,6 +330,9 @@ func normalizeWaveform(raw []byte) []byte {
 }
 
 func quotedContext(evt *events.Message) *waE2E.ContextInfo {
+	if evt == nil || unwrapMessage(evt.Message, 0).GetPollUpdateMessage() != nil {
+		return nil
+	}
 	return &waE2E.ContextInfo{
 		StanzaID:      proto.String(string(evt.Info.ID)),
 		Participant:   proto.String(evt.Info.Sender.String()),
@@ -350,7 +356,7 @@ func quotedContextLite(evt *events.Message) *waE2E.ContextInfo {
 }
 
 func (b *Bot) encodeImageReply(ctx context.Context, img command.ImageReply, source *events.Message) (*waE2E.Message, error) {
-	upload, err := b.client.Upload(ctx, img.Data, whatsmeow.MediaImage)
+	upload, err := b.uploadMedia(ctx, img.FilePath, img.Data, whatsmeow.MediaImage)
 	if err != nil {
 		return nil, fmt.Errorf("upload image reply: %w", err)
 	}
@@ -361,6 +367,12 @@ func (b *Bot) encodeImageReply(ctx context.Context, img command.ImageReply, sour
 	var contextInfo *waE2E.ContextInfo
 	if source != nil {
 		contextInfo = quotedContext(source)
+	}
+	if len(img.Mentions) > 0 {
+		if contextInfo == nil {
+			contextInfo = &waE2E.ContextInfo{}
+		}
+		contextInfo.MentionedJID = img.Mentions
 	}
 	msg := &waE2E.ImageMessage{
 		URL:               proto.String(upload.URL),
@@ -373,14 +385,35 @@ func (b *Bot) encodeImageReply(ctx context.Context, img command.ImageReply, sour
 		MediaKeyTimestamp: proto.Int64(time.Now().Unix()),
 		ContextInfo:       contextInfo,
 	}
+	if img.Width > 0 {
+		msg.Width = proto.Uint32(img.Width)
+	}
+	if img.Height > 0 {
+		msg.Height = proto.Uint32(img.Height)
+	}
+	if len(img.Thumb) > 0 {
+		msg.JPEGThumbnail = img.Thumb
+	}
 	if strings.TrimSpace(img.Caption) != "" {
 		msg.Caption = proto.String(img.Caption)
 	}
 	return &waE2E.Message{ImageMessage: msg}, nil
 }
 
+func (b *Bot) uploadMedia(ctx context.Context, filePath string, data []byte, mediaType whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
+	if path := strings.TrimSpace(filePath); path != "" {
+		f, err := os.Open(path)
+		if err != nil {
+			return whatsmeow.UploadResponse{}, fmt.Errorf("open media file: %w", err)
+		}
+		defer f.Close()
+		return b.client.UploadReader(ctx, f, nil, mediaType)
+	}
+	return b.client.Upload(ctx, data, mediaType)
+}
+
 func (b *Bot) encodeAudioReply(ctx context.Context, audio command.AudioReply, source *events.Message) (*waE2E.Message, error) {
-	upload, err := b.client.Upload(ctx, audio.Data, whatsmeow.MediaAudio)
+	upload, err := b.uploadMedia(ctx, audio.FilePath, audio.Data, whatsmeow.MediaAudio)
 	if err != nil {
 		return nil, fmt.Errorf("upload audio reply: %w", err)
 	}
@@ -416,11 +449,49 @@ func (b *Bot) encodeAudioReply(ctx context.Context, audio command.AudioReply, so
 }
 
 func (b *Bot) encodeVideoReply(ctx context.Context, video command.VideoReply, source *events.Message) (*waE2E.Message, error) {
-	upload, err := b.client.Upload(ctx, video.Data, whatsmeow.MediaVideo)
+	upload, err := b.uploadMedia(ctx, video.FilePath, video.Data, whatsmeow.MediaVideo)
 	if err != nil {
 		return nil, fmt.Errorf("upload video reply: %w", err)
 	}
 	return buildVideoMessage(video, upload, source), nil
+}
+
+func (b *Bot) encodeDocumentReply(ctx context.Context, doc command.DocumentReply, source *events.Message) (*waE2E.Message, error) {
+	upload, err := b.uploadMedia(ctx, doc.FilePath, doc.Data, whatsmeow.MediaDocument)
+	if err != nil {
+		return nil, fmt.Errorf("upload document reply: %w", err)
+	}
+	var contextInfo *waE2E.ContextInfo
+	if source != nil {
+		contextInfo = quotedContext(source)
+	}
+	mime := strings.TrimSpace(doc.MIMEType)
+	if mime == "" {
+		mime = "application/octet-stream"
+	}
+	fileName := strings.TrimSpace(doc.FileName)
+	if fileName == "" {
+		fileName = "file"
+	}
+	docMsg := &waE2E.DocumentMessage{
+		URL:               proto.String(upload.URL),
+		DirectPath:        proto.String(upload.DirectPath),
+		MediaKey:          upload.MediaKey,
+		FileEncSHA256:     upload.FileEncSHA256,
+		FileSHA256:        upload.FileSHA256,
+		FileLength:        proto.Uint64(upload.FileLength),
+		Mimetype:          proto.String(mime),
+		FileName:          proto.String(fileName),
+		MediaKeyTimestamp: proto.Int64(time.Now().Unix()),
+		ContextInfo:       contextInfo,
+	}
+	if strings.TrimSpace(doc.Title) != "" {
+		docMsg.Title = proto.String(doc.Title)
+	}
+	if strings.TrimSpace(doc.Caption) != "" {
+		docMsg.Caption = proto.String(doc.Caption)
+	}
+	return &waE2E.Message{DocumentMessage: docMsg}, nil
 }
 
 func buildVideoMessage(video command.VideoReply, upload whatsmeow.UploadResponse, source *events.Message) *waE2E.Message {
@@ -453,6 +524,9 @@ func buildVideoMessage(video command.VideoReply, upload whatsmeow.UploadResponse
 		Height:            proto.Uint32(h),
 		MediaKeyTimestamp: proto.Int64(time.Now().Unix()),
 		ContextInfo:       contextInfo,
+	}
+	if len(upload.StreamingSidecar) > 0 {
+		videoMsg.StreamingSidecar = upload.StreamingSidecar
 	}
 	if len(video.Thumb) > 0 {
 		videoMsg.JPEGThumbnail = video.Thumb
@@ -503,6 +577,9 @@ func buildVideoNoteMessage(note command.VideoNoteReply, upload whatsmeow.UploadR
 		Height:            proto.Uint32(h),
 		MediaKeyTimestamp: proto.Int64(time.Now().Unix()),
 		ContextInfo:       contextInfo,
+	}
+	if len(upload.StreamingSidecar) > 0 {
+		videoMsg.StreamingSidecar = upload.StreamingSidecar
 	}
 	if len(note.Thumb) > 0 {
 		videoMsg.JPEGThumbnail = note.Thumb

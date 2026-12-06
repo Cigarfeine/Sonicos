@@ -3,6 +3,8 @@ package app
 import (
 	"context"
 	"net/http"
+
+	"github.com/SafwanGanz/Sonicos/internal/functions/welcomecard"
 )
 
 // Run starts the HTTP server (if configured) and the WhatsApp bot, then blocks
@@ -18,6 +20,8 @@ func (a *App) Run(ctx context.Context) error {
 	} else {
 		a.logger.Warn("HTTP server not configured; web console unavailable")
 	}
+
+	go welcomecard.WarmHelpCards()
 
 	a.logger.Info("starting WhatsApp bot",
 		"workers", a.cfg.Workers,
