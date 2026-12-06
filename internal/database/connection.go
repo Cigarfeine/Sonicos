@@ -9,13 +9,16 @@ import (
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
+	_ "github.com/mattn/go-sqlite3"
 )
 
-// Open opens the PostgreSQL database, applies pool limits, and verifies connectivity.
-// The caller owns the returned handle.
+// Open opens the configured SQL database (PostgreSQL/pgx or SQLite/sqlite3),
+// applies pool limits, and verifies connectivity. The caller owns the returned handle.
 func Open(ctx context.Context, driver, address string) (*sql.DB, error) {
-	if driver != "pgx" {
-		return nil, fmt.Errorf("unsupported database driver %q (only pgx/PostgreSQL is supported)", driver)
+	switch driver {
+	case "pgx", "sqlite3":
+	default:
+		return nil, fmt.Errorf("unsupported database driver %q (supported: pgx, sqlite3)", driver)
 	}
 
 	db, err := sql.Open(driver, address)
@@ -23,10 +26,15 @@ func Open(ctx context.Context, driver, address string) (*sql.DB, error) {
 		return nil, fmt.Errorf("open %s database: %w", driver, err)
 	}
 
-	db.SetMaxOpenConns(10)
-	db.SetMaxIdleConns(5)
-	db.SetConnMaxLifetime(15 * time.Minute)
-	db.SetConnMaxIdleTime(2 * time.Minute)
+	if driver == "sqlite3" {
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+	} else {
+		db.SetMaxOpenConns(10)
+		db.SetMaxIdleConns(5)
+		db.SetConnMaxLifetime(15 * time.Minute)
+		db.SetConnMaxIdleTime(2 * time.Minute)
+	}
 
 	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	err = db.PingContext(pingCtx)

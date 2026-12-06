@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	incomingSkewTolerance = 2 * time.Second
+	incomingSkewTolerance = 15 * time.Second
 	offlineSyncMaxAge     = 30 * time.Second
 )
 
@@ -76,6 +76,14 @@ type Bot struct {
 
 // CallClient returns the meowcaller engine used for group audio streaming.
 func (b *Bot) CallClient() *meowcaller.Client { return b.callClient }
+
+// WelcomeService returns the welcome/profile lookup service if initialized.
+func (b *Bot) WelcomeService() *welcome.Service {
+	if b == nil {
+		return nil
+	}
+	return b.welcomeService
+}
 
 func (b *Bot) SetModerationStore(store command.ModerationStore) {
 	b.moderation = store
@@ -249,6 +257,46 @@ func (b *Bot) shouldIgnoreIncomingMessage(evt *events.Message) (string, bool) {
 	return "", false
 }
 
+func (b *Bot) shouldIgnoreGroupChange(evt *events.GroupInfo) (string, bool) {
+	if evt == nil || (len(evt.Join) == 0 && len(evt.Leave) == 0) {
+		return "empty_change", true
+	}
+	now := b.currentTime()
+
+	b.syncMu.Lock()
+	if b.offlineSyncing && !b.offlineSyncStartedAt.IsZero() && now.Sub(b.offlineSyncStartedAt) > offlineSyncMaxAge {
+		b.offlineSyncing = false
+		b.offlineSyncStartedAt = time.Time{}
+		b.offlineMessagesRemaining = 0
+	}
+	offlineSyncing := b.offlineSyncing
+	awaitingConnect := b.awaitingConnect
+	acceptAfter := b.acceptAfter
+	b.syncMu.Unlock()
+
+	const joinSkewTolerance = 30 * time.Second
+	if offlineSyncing {
+		isClearlyLive := !evt.Timestamp.IsZero() &&
+			!acceptAfter.IsZero() &&
+			evt.Timestamp.UTC().After(acceptAfter.Truncate(time.Second).Add(incomingSkewTolerance))
+		if !isClearlyLive {
+			return "offline_sync", true
+		}
+	}
+
+	cutoff := acceptAfter
+	if awaitingConnect && now.After(cutoff) {
+		cutoff = now
+	}
+	if !cutoff.IsZero() && !evt.Timestamp.IsZero() {
+		earliestAccepted := cutoff.Truncate(time.Second).Add(-joinSkewTolerance)
+		if evt.Timestamp.UTC().Before(earliestAccepted) {
+			return "before_connect", true
+		}
+	}
+	return "", false
+}
+
 func (b *Bot) warmGroupCache(ctx context.Context) {
 	if b.client == nil || b.client.Store == nil || b.client.Store.ID == nil {
 		return
@@ -356,6 +404,10 @@ func (b *Bot) Run(ctx context.Context) error {
 		pool.Go(workerCtx, (&workers.Scheduler{Interval: queue.PollEvery, Task: b.sweepOnce}).Run)
 	}
 
+	if b.moderation != nil {
+		pool.Go(workerCtx, (&workers.Scheduler{Interval: 15 * time.Second, Task: b.dispatchDueReminders}).Run)
+	}
+
 	b.client.AddEventHandler(b.handleEvent(workerCtx))
 
 	if b.client.Store.ID == nil {
@@ -419,10 +471,20 @@ func (b *Bot) handleEvent(ctx context.Context) whatsmeow.EventHandler {
 			if evt != nil && b.groups != nil {
 				b.groups.Invalidate(evt.JID.String())
 			}
-			if evt != nil && b.welcomeService != nil {
-				if err := b.welcomeService.HandleGroupInfo(ctx, evt); err != nil {
-					b.logger.Error("handle welcome", "group", evt.JID.String(), "error", err)
+			if evt != nil && (len(evt.Join) > 0 || len(evt.Leave) > 0) && b.welcomeService != nil {
+				if reason, ignore := b.shouldIgnoreGroupChange(evt); ignore {
+					if b.logger != nil {
+						b.logger.Debug("ignoring group change event", "group", evt.JID.String(), "reason", reason)
+					}
+					return
 				}
+				go func(groupEvt *events.GroupInfo) {
+					wctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+					defer cancel()
+					if err := b.welcomeService.HandleGroupInfo(wctx, groupEvt); err != nil && b.logger != nil {
+						b.logger.Error("handle group change", "group", groupEvt.JID.String(), "error", err)
+					}
+				}(evt)
 			}
 		case *events.Connected:
 			if b.logger != nil {

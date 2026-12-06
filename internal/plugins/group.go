@@ -1,12 +1,23 @@
 package plugins
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"image"
+	_ "image/gif"
+	"image/jpeg"
+	_ "image/png"
 	"log/slog"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/SafwanGanz/Sonicos/internal/commands"
+	"github.com/SafwanGanz/Sonicos/internal/functions/welcomecard"
+	"github.com/SafwanGanz/Sonicos/internal/shared"
+	xdraw "golang.org/x/image/draw"
+	_ "golang.org/x/image/webp"
 )
 
 func init() {
@@ -32,13 +43,14 @@ func init() {
 		{Name: "reject", Category: "Group (Admins)", Description: "Reject pending join request(s): all, @mention, or number", Handler: rejectJoinRequests},
 		{Name: "requests", Category: "Group (Admins)", Description: "List pending group join requests", Handler: listJoinRequests},
 		{Name: "revokelink", Aliases: []string{"resetlink"}, Category: "Group (Admins)", Description: "Reset and show a new group invite link", Handler: resetInviteLink},
+		{Name: "goodbye", Aliases: []string{"farewell"}, Category: "Group (Admins)", Description: "Configure farewell messages: status, on, off, test, set, reset", Handler: setGoodbye},
 		{Name: "setdesc", Category: "Group (Admins)", Description: "Change the group description", Handler: setGroupDesc},
 		{Name: "setname", Category: "Group (Admins)", Description: "Change the group name", Handler: setGroupName},
 		{Name: "setpp", Category: "Group (Admins)", Description: "Set the group photo from an attached or quoted image", Handler: setGroupPhoto},
 		{Name: "tagall", Aliases: []string{"everyone"}, Category: "Group (Admins)", Description: "Mention all group members", Handler: tagAll},
 		{Name: "unlock", Category: "Group (Admins)", Description: "Allow all members to edit group info", Handler: unlockGroup},
 		{Name: "unmute", Category: "Group (Admins)", Description: "Allow all members to send messages", Handler: unmuteGroup},
-		{Name: "welcome", Category: "Group (Admins)", Description: "Toggle welcome messages: on or off", Handler: setWelcome},
+		{Name: "welcome", Category: "Group (Admins)", Description: "Configure welcome card & messages: status, on, off, test, set, reset, theme, bg, autodelete", Handler: setWelcome},
 	} {
 		command.Register(cmd)
 	}
@@ -152,25 +164,123 @@ func groupInfo(ctx context.Context, msg command.Message, _ []string, reply comma
 			admins++
 		}
 	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "*%s*\n", info.Name)
-	fmt.Fprintf(&b, "Members: %d (%d admins)\n", len(info.Participants), admins)
-	if info.Owner != "" {
-		fmt.Fprintf(&b, "Owner: @%s\n", jidUser(info.Owner))
-	}
-	fmt.Fprintf(&b, "Messages: %s\n", boolLabel(info.Announce, "admins only", "everyone"))
-	fmt.Fprintf(&b, "Edit info: %s\n", boolLabel(info.Locked, "admins only", "everyone"))
-	fmt.Fprintf(&b, "Join approval: %s\n", boolLabel(info.Approval, "on", "off"))
-	fmt.Fprintf(&b, "Add members: %s\n", boolLabel(info.MemberAddAll, "everyone", "admins only"))
-	fmt.Fprintf(&b, "Disappearing: %s", formatEphemeral(info.EphemeralSec))
-	if topic := strings.TrimSpace(info.Topic); topic != "" {
-		fmt.Fprintf(&b, "\n\nDescription:\n%s", topic)
-	}
+
 	var mentions []string
 	if info.Owner != "" {
 		mentions = append(mentions, info.Owner)
 	}
-	return reply(ctx, command.Reply{Text: b.String(), Mentions: mentions})
+
+	var activeShields []string
+	var welcomeOn, goodbyeOn bool
+	var themeMode string
+	if msg.ModerationStore != nil {
+		if shields, err := msg.ModerationStore.GetShields(ctx, msg.Chat); err == nil {
+			if shields.AntiLoud {
+				activeShields = append(activeShields, "Anti-Loud")
+			}
+			if shields.AntiLink {
+				activeShields = append(activeShields, "Anti-Link")
+			}
+			if shields.AntiSpam {
+				activeShields = append(activeShields, "Anti-Spam")
+			}
+			if shields.AntiStickerFlood {
+				activeShields = append(activeShields, "Sticker Flood")
+			}
+			if shields.AntiRaid {
+				activeShields = append(activeShields, "Anti-Raid")
+			}
+		}
+		if ws, err := msg.ModerationStore.GetWelcomeSettings(ctx, msg.Chat); err == nil {
+			welcomeOn = ws.Enabled
+		}
+		if cfg, err := msg.ModerationStore.GetGroupConfig(ctx, msg.Chat); err == nil {
+			goodbyeOn = cfg.GoodbyeEnabled
+			themeMode = cfg.WelcomeTheme
+		}
+	}
+
+	var cardCap strings.Builder
+	fmt.Fprintf(&cardCap, "*%s*\n%s\n\n", info.Name, helpMenuRule)
+	cardCap.WriteString("── *Details* ──\n")
+	if info.Owner != "" {
+		fmt.Fprintf(&cardCap, "> *Owner:* @%s\n", jidUser(info.Owner))
+	}
+	fmt.Fprintf(&cardCap, "> *Add Members:* %s  ·  *Disappearing:* %s\n",
+		boolLabel(info.MemberAddAll, "Everyone", "Admins only"),
+		formatEphemeral(info.EphemeralSec))
+	if topic := strings.TrimSpace(info.Topic); topic != "" {
+		cardCap.WriteString("\n── *Description* ──\n")
+		for _, ln := range strings.Split(topic, "\n") {
+			fmt.Fprintf(&cardCap, "> %s\n", strings.TrimRight(ln, "\r"))
+		}
+	}
+	cardCap.WriteString("\n`■ SONICOS`")
+
+	var fallbackCap strings.Builder
+	fmt.Fprintf(&fallbackCap, "*%s* — _%d Members · %d Admins_\n%s\n\n", info.Name, len(info.Participants), admins, helpMenuRule)
+	fallbackCap.WriteString("── *Group Settings* ──\n")
+	if info.Owner != "" {
+		fmt.Fprintf(&fallbackCap, "> *Owner:* @%s\n", jidUser(info.Owner))
+	}
+	fmt.Fprintf(&fallbackCap, "> *Messages:* %s  ·  *Edit Info:* %s\n",
+		boolLabel(info.Announce, "Admins only", "Everyone"),
+		boolLabel(info.Locked, "Admins only", "Everyone"))
+	fmt.Fprintf(&fallbackCap, "> *Approval:* %s  ·  *Add:* %s\n",
+		boolLabel(info.Approval, "On", "Off"),
+		boolLabel(info.MemberAddAll, "Everyone", "Admins only"))
+	fmt.Fprintf(&fallbackCap, "> *Disappearing:* %s\n", formatEphemeral(info.EphemeralSec))
+	if len(activeShields) > 0 {
+		fmt.Fprintf(&fallbackCap, "> *Shields:* %s\n", strings.Join(activeShields, " · "))
+	}
+	if topic := strings.TrimSpace(info.Topic); topic != "" {
+		fallbackCap.WriteString("\n── *Description* ──\n")
+		for _, ln := range strings.Split(topic, "\n") {
+			fmt.Fprintf(&fallbackCap, "> %s\n", strings.TrimRight(ln, "\r"))
+		}
+	}
+	fallbackCap.WriteString("\n`■ SONICOS`")
+
+	var groupIcon image.Image
+	if msg.ProfileLookup != nil {
+		groupIcon = msg.ProfileLookup.FetchGroupIcon(ctx, msg.Chat)
+	}
+
+	if release, slotErr := shared.AcquireRenderSlot(ctx); slotErr == nil {
+		jpegData, thumbData, w, h, renderErr := welcomecard.GenerateGroupInfoJPEG(welcomecard.GroupInfoOptions{
+			GroupName:     info.Name,
+			Description:   info.Topic,
+			MemberCount:   len(info.Participants),
+			AdminCount:    admins,
+			ActiveShields: activeShields,
+			WelcomeOn:     welcomeOn,
+			GoodbyeOn:     goodbyeOn,
+			Locked:        info.Locked,
+			Announce:      info.Announce,
+			Approval:      info.Approval,
+			GroupIcon:     groupIcon,
+			ThemeMode:     themeMode,
+		})
+		release()
+		if renderErr == nil && len(jpegData) > 0 {
+			return reply(ctx, command.Reply{
+				Image: &command.ImageReply{
+					Data:     jpegData,
+					Thumb:    thumbData,
+					MIMEType: "image/jpeg",
+					Width:    uint32(w),
+					Height:   uint32(h),
+					Caption:  cardCap.String(),
+					Mentions: mentions,
+				},
+				Mentions: mentions,
+			})
+		} else if renderErr != nil {
+			slog.Warn("render groupinfo card failed, falling back to text", "chat", msg.Chat, "error", renderErr)
+		}
+	}
+
+	return reply(ctx, command.Reply{Text: fallbackCap.String(), Mentions: mentions})
 }
 
 func listAdmins(ctx context.Context, msg command.Message, _ []string, reply command.ReplyFunc) error {
@@ -188,14 +298,14 @@ func listAdmins(ctx context.Context, msg command.Message, _ []string, reply comm
 		if p.IsSuperAdmin {
 			role = "Owner"
 		}
-		lines = append(lines, fmt.Sprintf("- @%s (%s)", jidUser(p.JID), role))
+		lines = append(lines, fmt.Sprintf("> @%s — _%s_", jidUser(p.JID), role))
 		mentions = append(mentions, p.JID)
 	}
 	if len(lines) == 0 {
 		return reply(ctx, command.Reply{Text: "No admins found in this group."})
 	}
 	return reply(ctx, command.Reply{
-		Text:     "Group Admins:\n" + strings.Join(lines, "\n"),
+		Text:     fmt.Sprintf("*GROUP ADMINS (%d)*\n%s\n\n%s", len(lines), helpMenuRule, strings.Join(lines, "\n")),
 		Mentions: mentions,
 	})
 }
@@ -589,24 +699,288 @@ func setWelcome(ctx context.Context, msg command.Message, args []string, reply c
 	if _, ok, err := requireGroupAdmin(ctx, msg, reply, false); !ok || err != nil {
 		return err
 	}
-	if len(args) == 0 {
-		return reply(ctx, command.Reply{Text: "Usage: !welcom <on|off>"})
-	}
-	var enabled bool
-	switch strings.ToLower(args[0]) {
-	case "on", "true", "enable":
-		enabled = true
-	case "off", "false", "disable":
-		enabled = false
-	default:
-		return reply(ctx, command.Reply{Text: "Usage: !welcom <on|off>"})
-	}
 	if msg.ModerationStore == nil {
 		return reply(ctx, command.Reply{Text: "Welcome settings storage is unavailable."})
 	}
-	if err := msg.ModerationStore.SetWelcomeEnabled(ctx, msg.Chat, enabled); err != nil {
-		slog.Error("set welcome enabled", "chat", msg.Chat, "error", err)
-		return reply(ctx, command.Reply{Text: "Couldn't update welcome setting."})
+
+	sub := "status"
+	if len(args) > 0 {
+		sub = strings.ToLower(strings.TrimSpace(args[0]))
 	}
-	return reply(ctx, command.Reply{Text: fmt.Sprintf("Welcome messages turned %s.", boolLabel(enabled, "on", "off"))})
+
+	switch sub {
+	case "status":
+		settings, err := msg.ModerationStore.GetWelcomeSettings(ctx, msg.Chat)
+		if err != nil {
+			slog.Error("get welcome settings", "chat", msg.Chat, "error", err)
+			return reply(ctx, command.Reply{Text: "Couldn't read welcome settings."})
+		}
+		cfg, _ := msg.ModerationStore.GetGroupConfig(ctx, msg.Chat)
+		bgData, _, _ := msg.ModerationStore.GetWelcomeBackground(ctx, msg.Chat)
+		custom := strings.TrimSpace(settings.CustomText)
+		if custom == "" {
+			custom = "Default"
+		}
+		themeLabel := "Dark (Charcoal)"
+		if strings.EqualFold(cfg.WelcomeTheme, "light") {
+			themeLabel = "Light (Swiss Paper)"
+		}
+		bgLabel := "Default"
+		if len(bgData) > 0 {
+			bgLabel = "Custom image"
+		}
+		autoDelLabel := "Off"
+		if cfg.WelcomeAutoDeleteSec > 0 {
+			autoDelLabel = formatDurationShort(time.Duration(cfg.WelcomeAutoDeleteSec) * time.Second)
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf(
+			"*WELCOME SETTINGS*\n%s\n\n> *Status:* %s\n> *Theme:* %s\n> *Backdrop:* %s\n> *Auto-Delete:* %s\n> *Caption:* %s\n\n_Run `%shelp welcome` for options_",
+			helpMenuRule,
+			boolLabel(settings.Enabled, "ON", "OFF"),
+			themeLabel,
+			bgLabel,
+			autoDelLabel,
+			custom,
+			botPrefix(),
+		)})
+	case "on", "true", "enable":
+		if err := msg.ModerationStore.SetWelcomeEnabled(ctx, msg.Chat, true); err != nil {
+			slog.Error("set welcome enabled", "chat", msg.Chat, "error", err)
+			return reply(ctx, command.Reply{Text: "Couldn't update welcome setting."})
+		}
+		return reply(ctx, command.Reply{Text: "Welcome messages turned on. Run !welcome test to preview the card."})
+	case "off", "false", "disable":
+		if err := msg.ModerationStore.SetWelcomeEnabled(ctx, msg.Chat, false); err != nil {
+			slog.Error("set welcome enabled", "chat", msg.Chat, "error", err)
+			return reply(ctx, command.Reply{Text: "Couldn't update welcome setting."})
+		}
+		return reply(ctx, command.Reply{Text: "Welcome messages turned off."})
+	case "theme":
+		if len(args) < 2 {
+			return reply(ctx, command.Reply{Text: "Usage: !welcome theme <dark|light>"})
+		}
+		mode := strings.ToLower(strings.TrimSpace(args[1]))
+		if mode != "dark" && mode != "light" {
+			return reply(ctx, command.Reply{Text: "Supported themes: dark, light"})
+		}
+		if err := msg.ModerationStore.SetGroupConfigField(ctx, msg.Chat, "welcome_theme", mode); err != nil {
+			slog.Error("set welcome theme", "chat", msg.Chat, "error", err)
+			return reply(ctx, command.Reply{Text: "Couldn't update welcome theme."})
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Welcome card theme set to *%s*. Run !welcome test to preview it.", mode)})
+	case "autodelete", "autodel":
+		if len(args) < 2 {
+			return reply(ctx, command.Reply{Text: "Usage: !welcome autodelete <duration|off> (e.g. 5m, 1h)"})
+		}
+		raw := strings.ToLower(strings.TrimSpace(args[1]))
+		if raw == "off" || raw == "0" || raw == "disable" {
+			if err := msg.ModerationStore.SetGroupConfigField(ctx, msg.Chat, "welcome_autodelete_sec", "0"); err != nil {
+				return reply(ctx, command.Reply{Text: "Couldn't update auto-delete timer."})
+			}
+			return reply(ctx, command.Reply{Text: "Welcome auto-delete turned OFF."})
+		}
+		d, err := parseDurationExpr(raw)
+		if err != nil || d < 5*time.Second || d > 24*time.Hour {
+			return reply(ctx, command.Reply{Text: "Auto-delete duration must be between 5s and 24h (or off)."})
+		}
+		sec := int(d.Seconds())
+		if err := msg.ModerationStore.SetGroupConfigField(ctx, msg.Chat, "welcome_autodelete_sec", strconv.Itoa(sec)); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't save auto-delete timer."})
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Welcome messages will auto-delete after *%s*.", formatDurationShort(d))})
+	case "bg", "backdrop", "background":
+		if len(args) > 1 {
+			sub2 := strings.ToLower(strings.TrimSpace(args[1]))
+			if sub2 == "clear" || sub2 == "reset" || sub2 == "off" || sub2 == "remove" {
+				if err := msg.ModerationStore.ClearWelcomeBackground(ctx, msg.Chat); err != nil {
+					slog.Error("clear welcome background", "chat", msg.Chat, "error", err)
+					return reply(ctx, command.Reply{Text: "Couldn't clear custom welcome backdrop."})
+				}
+				return reply(ctx, command.Reply{Text: "Custom welcome backdrop cleared. Default editorial gradient restored."})
+			}
+		}
+		if msg.MediaSource == nil {
+			return reply(ctx, command.Reply{Text: "Attach or reply to an image, then send !welcome bg (or use !welcome bg clear)."})
+		}
+		media, err := msg.MediaSource.Download(ctx)
+		if err != nil {
+			slog.Error("download welcome backdrop", "chat", msg.Chat, "error", err)
+			return reply(ctx, command.Reply{Text: "Couldn't download that image."})
+		}
+		if media.Kind != command.MediaImage {
+			return reply(ctx, command.Reply{Text: "Welcome backdrop must be a photo/image."})
+		}
+		encoded, err := normalizeWelcomeBackground(media.Data)
+		if err != nil {
+			slog.Warn("encode welcome backdrop", "chat", msg.Chat, "error", err)
+			return reply(ctx, command.Reply{Text: "Couldn't process that image for the welcome card."})
+		}
+		if err := msg.ModerationStore.SetWelcomeBackground(ctx, msg.Chat, "image/jpeg", encoded); err != nil {
+			slog.Error("save welcome backdrop", "chat", msg.Chat, "error", err)
+			return reply(ctx, command.Reply{Text: "Couldn't save custom welcome backdrop."})
+		}
+		return reply(ctx, command.Reply{Text: "Custom welcome backdrop saved! Run !welcome test to preview the card."})
+	case "set":
+		text := strings.TrimSpace(strings.Join(args[1:], " "))
+		if text == "" {
+			return reply(ctx, command.Reply{Text: "Usage: !welcome set <message>\nPlaceholders: {user}, {group}, {count}"})
+		}
+		if len([]rune(text)) > 500 {
+			return reply(ctx, command.Reply{Text: "Welcome message must be 500 characters or fewer."})
+		}
+		if err := msg.ModerationStore.SetWelcomeCustomText(ctx, msg.Chat, text); err != nil {
+			slog.Error("set welcome custom text", "chat", msg.Chat, "error", err)
+			return reply(ctx, command.Reply{Text: "Couldn't save custom welcome message."})
+		}
+		return reply(ctx, command.Reply{Text: "Custom welcome message saved. Run !welcome test to preview it."})
+	case "reset", "clear":
+		if err := msg.ModerationStore.SetWelcomeCustomText(ctx, msg.Chat, ""); err != nil {
+			slog.Error("reset welcome custom text", "chat", msg.Chat, "error", err)
+			return reply(ctx, command.Reply{Text: "Couldn't reset custom welcome message."})
+		}
+		return reply(ctx, command.Reply{Text: "Custom welcome message reset to default."})
+	case "test", "preview":
+		if msg.WelcomeService == nil {
+			return reply(ctx, command.Reply{Text: "Welcome preview service is unavailable right now."})
+		}
+		targetJID, nameHint := resolvePreviewTarget(msg)
+		if err := msg.WelcomeService.SendWelcomePreview(ctx, msg.Chat, targetJID, nameHint); err != nil {
+			slog.Error("send welcome preview", "chat", msg.Chat, "target", targetJID, "error", err)
+			return reply(ctx, command.Reply{Text: "Couldn't send welcome preview."})
+		}
+		return nil
+	default:
+		return reply(ctx, command.Reply{Text: "Usage: !welcome <status|on|off|test|theme|bg|autodelete|set <msg>|reset>"})
+	}
+}
+
+func setGoodbye(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	if _, ok, err := requireGroupAdmin(ctx, msg, reply, false); !ok || err != nil {
+		return err
+	}
+	if msg.ModerationStore == nil {
+		return reply(ctx, command.Reply{Text: "Goodbye settings storage is unavailable."})
+	}
+
+	sub := "status"
+	if len(args) > 0 {
+		sub = strings.ToLower(strings.TrimSpace(args[0]))
+	}
+
+	switch sub {
+	case "status":
+		cfg, err := msg.ModerationStore.GetGroupConfig(ctx, msg.Chat)
+		if err != nil {
+			slog.Error("get goodbye settings", "chat", msg.Chat, "error", err)
+			return reply(ctx, command.Reply{Text: "Couldn't read goodbye settings."})
+		}
+		custom := strings.TrimSpace(cfg.GoodbyeText)
+		if custom == "" {
+			custom = "Default"
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf(
+			"*GOODBYE SETTINGS*\n%s\n\n> *Status:* %s\n> *Message:* %s\n\n_Run `%shelp goodbye` for options_",
+			helpMenuRule,
+			boolLabel(cfg.GoodbyeEnabled, "ON", "OFF"),
+			custom,
+			botPrefix(),
+		)})
+	case "on", "true", "enable":
+		if err := msg.ModerationStore.SetGroupConfigField(ctx, msg.Chat, "goodbye_enabled", "1"); err != nil {
+			slog.Error("set goodbye enabled", "chat", msg.Chat, "error", err)
+			return reply(ctx, command.Reply{Text: "Couldn't update goodbye setting."})
+		}
+		return reply(ctx, command.Reply{Text: "Goodbye messages turned on. Run !goodbye test to preview it."})
+	case "off", "false", "disable":
+		if err := msg.ModerationStore.SetGroupConfigField(ctx, msg.Chat, "goodbye_enabled", "0"); err != nil {
+			slog.Error("set goodbye enabled", "chat", msg.Chat, "error", err)
+			return reply(ctx, command.Reply{Text: "Couldn't update goodbye setting."})
+		}
+		return reply(ctx, command.Reply{Text: "Goodbye messages turned off."})
+	case "set":
+		text := strings.TrimSpace(strings.Join(args[1:], " "))
+		if text == "" {
+			return reply(ctx, command.Reply{Text: "Usage: !goodbye set <message>\nPlaceholders: {user}, {name}, {group}, {count}"})
+		}
+		if len([]rune(text)) > 500 {
+			return reply(ctx, command.Reply{Text: "Goodbye message must be 500 characters or fewer."})
+		}
+		if err := msg.ModerationStore.SetGroupConfigField(ctx, msg.Chat, "goodbye_text", text); err != nil {
+			slog.Error("set goodbye custom text", "chat", msg.Chat, "error", err)
+			return reply(ctx, command.Reply{Text: "Couldn't save custom goodbye message."})
+		}
+		return reply(ctx, command.Reply{Text: "Custom goodbye message saved. Run !goodbye test to preview it."})
+	case "reset", "clear":
+		if err := msg.ModerationStore.SetGroupConfigField(ctx, msg.Chat, "goodbye_text", ""); err != nil {
+			slog.Error("reset goodbye custom text", "chat", msg.Chat, "error", err)
+			return reply(ctx, command.Reply{Text: "Couldn't reset custom goodbye message."})
+		}
+		return reply(ctx, command.Reply{Text: "Custom goodbye message reset to default."})
+	case "test", "preview":
+		if msg.WelcomeService == nil {
+			return reply(ctx, command.Reply{Text: "Welcome preview service is unavailable right now."})
+		}
+		targetJID, nameHint := resolvePreviewTarget(msg)
+		if err := msg.WelcomeService.SendGoodbyePreview(ctx, msg.Chat, targetJID, nameHint); err != nil {
+			slog.Error("send goodbye preview", "chat", msg.Chat, "target", targetJID, "error", err)
+			return reply(ctx, command.Reply{Text: "Couldn't send goodbye preview."})
+		}
+		return nil
+	default:
+		return reply(ctx, command.Reply{Text: "Usage: !goodbye <status|on|off|test|set <message>|reset>"})
+	}
+}
+
+func resolvePreviewTarget(msg command.Message) (string, string) {
+	targetJID := msg.Sender
+	nameHint := msg.SenderName
+	if len(msg.MentionedJIDs) > 0 && strings.TrimSpace(msg.MentionedJIDs[0]) != "" {
+		targetJID = msg.MentionedJIDs[0]
+		if targetJID != msg.Sender {
+			nameHint = ""
+		}
+	} else if strings.TrimSpace(msg.QuotedSender) != "" {
+		targetJID = msg.QuotedSender
+		if targetJID != msg.Sender {
+			nameHint = ""
+		}
+	}
+	return targetJID, nameHint
+}
+
+func normalizeWelcomeBackground(raw []byte) ([]byte, error) {
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return nil, fmt.Errorf("empty image")
+	}
+	const maxDim = 1600
+	if w > maxDim || h > maxDim {
+		var nw, nh int
+		if w >= h {
+			nw = maxDim
+			nh = h * maxDim / w
+		} else {
+			nh = maxDim
+			nw = w * maxDim / h
+		}
+		if nw < 1 {
+			nw = 1
+		}
+		if nh < 1 {
+			nh = 1
+		}
+		dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
+		xdraw.CatmullRom.Scale(dst, dst.Bounds(), img, b, xdraw.Over, nil)
+		img = dst
+	}
+	var out bytes.Buffer
+	if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: 90}); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
 }

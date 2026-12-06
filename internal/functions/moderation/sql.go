@@ -23,6 +23,7 @@ const (
 	maxStagedMediaSize        = 10 << 20
 	maxReactionStickerBytes   = 1 << 20
 	maxReactionLibraryEntries = 100
+	maxWelcomeBgBytes         = 2 << 20
 )
 
 func normHash(h string) string {
@@ -66,16 +67,22 @@ type cachedWelcome struct {
 	expiresAt time.Time
 }
 
+type cachedGroupConfig struct {
+	cfg       command.GroupConfig
+	expiresAt time.Time
+}
+
 type SQLStore struct {
-	db           *sql.DB
-	isPostgres   bool
-	rateMu       sync.Mutex
-	rates        map[string]rateBucket
-	cacheMu      sync.RWMutex
-	shieldsCache map[string]cachedShields
-	bannedCache  map[string]cachedBanned
-	seenCache    map[string]cachedSeen
-	welcomeCache map[string]cachedWelcome
+	db               *sql.DB
+	isPostgres       bool
+	rateMu           sync.Mutex
+	rates            map[string]rateBucket
+	cacheMu          sync.RWMutex
+	shieldsCache     map[string]cachedShields
+	bannedCache      map[string]cachedBanned
+	seenCache        map[string]cachedSeen
+	welcomeCache     map[string]cachedWelcome
+	groupConfigCache map[string]cachedGroupConfig
 }
 
 func NewSQLStore(ctx context.Context, db *sql.DB, driver string) (*SQLStore, error) {
@@ -84,13 +91,14 @@ func NewSQLStore(ctx context.Context, db *sql.DB, driver string) (*SQLStore, err
 	}
 	lower := strings.ToLower(strings.TrimSpace(driver))
 	store := &SQLStore{
-		db:           db,
-		isPostgres:   lower == "pgx" || strings.HasPrefix(lower, "postgres"),
-		rates:        make(map[string]rateBucket),
-		shieldsCache: make(map[string]cachedShields),
-		bannedCache:  make(map[string]cachedBanned),
-		seenCache:    make(map[string]cachedSeen),
-		welcomeCache: make(map[string]cachedWelcome),
+		db:               db,
+		isPostgres:       lower == "pgx" || strings.HasPrefix(lower, "postgres"),
+		rates:            make(map[string]rateBucket),
+		shieldsCache:     make(map[string]cachedShields),
+		bannedCache:      make(map[string]cachedBanned),
+		seenCache:        make(map[string]cachedSeen),
+		welcomeCache:     make(map[string]cachedWelcome),
+		groupConfigCache: make(map[string]cachedGroupConfig),
 	}
 	if err := store.initSchema(ctx); err != nil {
 		return nil, err
@@ -99,6 +107,10 @@ func NewSQLStore(ctx context.Context, db *sql.DB, driver string) (*SQLStore, err
 }
 
 func (s *SQLStore) initSchema(ctx context.Context) error {
+	blobType := "BLOB"
+	if s.isPostgres {
+		blobType = "bytea"
+	}
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS sonicos_banned_stickers (
 			group_jid TEXT NOT NULL,
@@ -145,6 +157,32 @@ func (s *SQLStore) initSchema(ctx context.Context) error {
 			custom_text TEXT NOT NULL DEFAULT '',
 			updated_at BIGINT NOT NULL
 		)`,
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS sonicos_welcome_backgrounds (
+			group_jid TEXT PRIMARY KEY,
+			mime_type TEXT NOT NULL,
+			data %s NOT NULL,
+			updated_at BIGINT NOT NULL
+		)`, blobType),
+		`CREATE TABLE IF NOT EXISTS sonicos_group_activity (
+			group_jid TEXT NOT NULL,
+			user_jid TEXT NOT NULL,
+			display_name TEXT NOT NULL DEFAULT '',
+			messages INTEGER NOT NULL DEFAULT 0,
+			stickers INTEGER NOT NULL DEFAULT 0,
+			last_seen BIGINT NOT NULL,
+			PRIMARY KEY (group_jid, user_jid)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_sonicos_activity_top ON sonicos_group_activity (group_jid, messages DESC)`,
+		`CREATE TABLE IF NOT EXISTS sonicos_reminders (
+			id TEXT PRIMARY KEY,
+			chat_jid TEXT NOT NULL,
+			creator_jid TEXT NOT NULL,
+			text TEXT NOT NULL,
+			fire_at BIGINT NOT NULL,
+			interval_sec BIGINT NOT NULL DEFAULT 0,
+			created_at BIGINT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_sonicos_reminders_due ON sonicos_reminders (fire_at)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
@@ -523,6 +561,7 @@ func (s *SQLStore) GetShields(ctx context.Context, groupJID string) (command.Gro
 	shields.AntiLink = vals["anti_link"] == "1" || strings.EqualFold(vals["anti_link"], "true")
 	shields.AntiSpam = vals["anti_spam"] == "1" || strings.EqualFold(vals["anti_spam"], "true")
 	shields.AntiStickerFlood = vals["anti_sticker_flood"] == "1" || strings.EqualFold(vals["anti_sticker_flood"], "true")
+	shields.AntiRaid = vals["anti_raid"] == "1" || strings.EqualFold(vals["anti_raid"], "true")
 	if rawDB := strings.TrimSpace(vals["anti_loud_db"]); rawDB != "" {
 		if parsed, err := strconv.ParseFloat(rawDB, 64); err == nil {
 			shields.AntiLoudDB = parsed
@@ -554,6 +593,7 @@ func (s *SQLStore) SetShield(ctx context.Context, groupJID, field, value string)
 	}
 	s.cacheMu.Lock()
 	delete(s.shieldsCache, groupJID)
+	delete(s.groupConfigCache, groupJID)
 	s.cacheMu.Unlock()
 	return nil
 }
@@ -777,10 +817,7 @@ func (s *SQLStore) ListReactionStickers(ctx context.Context, ownerID string) ([]
 	return out, nil
 }
 
-type WelcomeSettings struct {
-	Enabled    bool
-	CustomText string
-}
+type WelcomeSettings = command.WelcomeSettings
 
 func (s *SQLStore) GetWelcomeSettings(ctx context.Context, groupJID string) (WelcomeSettings, error) {
 	now := time.Now()
@@ -852,4 +889,341 @@ func (s *SQLStore) SetWelcomeCustomText(ctx context.Context, groupJID, text stri
 	}
 	s.invalidateWelcome(groupJID)
 	return nil
+}
+
+func (s *SQLStore) GetGroupConfig(ctx context.Context, groupJID string) (command.GroupConfig, error) {
+	now := time.Now()
+	s.cacheMu.RLock()
+	if s.groupConfigCache != nil {
+		if entry, ok := s.groupConfigCache[groupJID]; ok && now.Before(entry.expiresAt) {
+			s.cacheMu.RUnlock()
+			return entry.cfg, nil
+		}
+	}
+	s.cacheMu.RUnlock()
+
+	rows, err := s.db.QueryContext(ctx, s.rebind(`
+		SELECT field, value FROM sonicos_group_shields WHERE group_jid = ?
+	`), groupJID)
+	if err != nil {
+		return command.GroupConfig{BotEnabled: true, ModerationEnabled: true, WelcomeTheme: "dark"}, fmt.Errorf("get group config: %w", err)
+	}
+	defer rows.Close()
+
+	vals := make(map[string]string)
+	for rows.Next() {
+		var field, value string
+		if err := rows.Scan(&field, &value); err != nil {
+			return command.GroupConfig{BotEnabled: true, ModerationEnabled: true, WelcomeTheme: "dark"}, fmt.Errorf("scan group config: %w", err)
+		}
+		vals[field] = value
+	}
+	if err := rows.Err(); err != nil {
+		return command.GroupConfig{BotEnabled: true, ModerationEnabled: true, WelcomeTheme: "dark"}, fmt.Errorf("iterate group config: %w", err)
+	}
+
+	cfg := command.GroupConfig{
+		BotEnabled:        true,
+		ModerationEnabled: true,
+		WelcomeTheme:      "dark",
+	}
+	if v, ok := vals["bot_enabled"]; ok {
+		cfg.BotEnabled = v == "1" || strings.EqualFold(v, "true")
+	}
+	if v, ok := vals["mod_enabled"]; ok {
+		cfg.ModerationEnabled = v == "1" || strings.EqualFold(v, "true")
+	}
+	if v, ok := vals["admin_only_commands"]; ok {
+		cfg.AdminOnlyCommands = v == "1" || strings.EqualFold(v, "true")
+	}
+	if raw := strings.TrimSpace(vals["disabled_commands"]); raw != "" {
+		var list []string
+		if err := json.Unmarshal([]byte(raw), &list); err == nil {
+			cfg.DisabledCommands = list
+		} else {
+			for _, part := range strings.Split(raw, ",") {
+				if t := strings.ToLower(strings.TrimSpace(part)); t != "" {
+					cfg.DisabledCommands = append(cfg.DisabledCommands, t)
+				}
+			}
+		}
+	}
+	if t := strings.ToLower(strings.TrimSpace(vals["welcome_theme"])); t == "light" || t == "dark" {
+		cfg.WelcomeTheme = t
+	}
+	if rawSec := strings.TrimSpace(vals["welcome_autodelete_sec"]); rawSec != "" {
+		if n, err := strconv.Atoi(rawSec); err == nil && n > 0 {
+			cfg.WelcomeAutoDeleteSec = n
+		}
+	}
+	if v, ok := vals["goodbye_enabled"]; ok {
+		cfg.GoodbyeEnabled = v == "1" || strings.EqualFold(v, "true")
+	}
+	if v, ok := vals["goodbye_text"]; ok {
+		cfg.GoodbyeText = v
+	}
+
+	now = time.Now()
+	s.cacheMu.Lock()
+	if s.groupConfigCache == nil {
+		s.groupConfigCache = make(map[string]cachedGroupConfig)
+	}
+	pruneCacheMap(s.groupConfigCache, func(v cachedGroupConfig) time.Time { return v.expiresAt }, now)
+	s.groupConfigCache[groupJID] = cachedGroupConfig{cfg: cfg, expiresAt: now.Add(sqlCacheTTL)}
+	s.cacheMu.Unlock()
+	return cfg, nil
+}
+
+func (s *SQLStore) SetGroupConfigField(ctx context.Context, groupJID, field, value string) error {
+	return s.SetShield(ctx, groupJID, field, value)
+}
+
+func (s *SQLStore) SetWelcomeBackground(ctx context.Context, groupJID, mimeType string, data []byte) error {
+	if len(data) == 0 {
+		return errors.New("welcome background image is empty")
+	}
+	if len(data) > maxWelcomeBgBytes {
+		return fmt.Errorf("welcome background exceeds %d MiB limit", maxWelcomeBgBytes>>20)
+	}
+	if strings.TrimSpace(mimeType) == "" {
+		mimeType = "image/jpeg"
+	}
+	now := time.Now().Unix()
+	if _, err := s.db.ExecContext(ctx, s.rebind(`
+		INSERT INTO sonicos_welcome_backgrounds (group_jid, mime_type, data, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT (group_jid) DO UPDATE SET mime_type = excluded.mime_type, data = excluded.data, updated_at = excluded.updated_at
+	`), groupJID, mimeType, data, now); err != nil {
+		return fmt.Errorf("save welcome background: %w", err)
+	}
+	return nil
+}
+
+func (s *SQLStore) GetWelcomeBackground(ctx context.Context, groupJID string) ([]byte, string, error) {
+	var data []byte
+	var mimeType string
+	err := s.db.QueryRowContext(ctx, s.rebind(`
+		SELECT data, mime_type FROM sonicos_welcome_backgrounds WHERE group_jid = ?
+	`), groupJID).Scan(&data, &mimeType)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", nil
+	}
+	if err != nil {
+		return nil, "", fmt.Errorf("get welcome background: %w", err)
+	}
+	return data, mimeType, nil
+}
+
+func (s *SQLStore) ClearWelcomeBackground(ctx context.Context, groupJID string) error {
+	if _, err := s.db.ExecContext(ctx, s.rebind(`
+		DELETE FROM sonicos_welcome_backgrounds WHERE group_jid = ?
+	`), groupJID); err != nil {
+		return fmt.Errorf("clear welcome background: %w", err)
+	}
+	return nil
+}
+
+func (s *SQLStore) RecordActivity(ctx context.Context, groupJID, userJID, displayName string, isSticker bool) error {
+	if strings.TrimSpace(groupJID) == "" || strings.TrimSpace(userJID) == "" {
+		return nil
+	}
+	now := time.Now().Unix()
+	stickerInc := 0
+	if isSticker {
+		stickerInc = 1
+	}
+	name := strings.TrimSpace(displayName)
+	if _, err := s.db.ExecContext(ctx, s.rebind(`
+		INSERT INTO sonicos_group_activity (group_jid, user_jid, display_name, messages, stickers, last_seen)
+		VALUES (?, ?, ?, 1, ?, ?)
+		ON CONFLICT (group_jid, user_jid) DO UPDATE SET
+			messages = sonicos_group_activity.messages + 1,
+			stickers = sonicos_group_activity.stickers + excluded.stickers,
+			display_name = CASE WHEN excluded.display_name <> '' THEN excluded.display_name ELSE sonicos_group_activity.display_name END,
+			last_seen = excluded.last_seen
+	`), groupJID, userJID, name, stickerInc, now); err != nil {
+		return fmt.Errorf("record group activity: %w", err)
+	}
+	return nil
+}
+
+func (s *SQLStore) GetTopActivity(ctx context.Context, groupJID string, limit int) ([]command.ActivityEntry, int, int, error) {
+	if limit <= 0 {
+		limit = 7
+	}
+	var totalMsgs, totalStickers int
+	if err := s.db.QueryRowContext(ctx, s.rebind(`
+		SELECT COALESCE(SUM(messages), 0), COALESCE(SUM(stickers), 0)
+		FROM sonicos_group_activity WHERE group_jid = ?
+	`), groupJID).Scan(&totalMsgs, &totalStickers); err != nil {
+		return nil, 0, 0, fmt.Errorf("sum group activity: %w", err)
+	}
+
+	rows, err := s.db.QueryContext(ctx, s.rebind(`
+		SELECT user_jid, display_name, messages, stickers, last_seen
+		FROM sonicos_group_activity
+		WHERE group_jid = ?
+		ORDER BY messages DESC, stickers DESC, last_seen DESC
+		LIMIT ?
+	`), groupJID, limit)
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("query top activity: %w", err)
+	}
+	defer rows.Close()
+
+	var entries []command.ActivityEntry
+	for rows.Next() {
+		var e command.ActivityEntry
+		if err := rows.Scan(&e.UserJID, &e.DisplayName, &e.Messages, &e.Stickers, &e.LastSeen); err != nil {
+			return nil, 0, 0, fmt.Errorf("scan activity entry: %w", err)
+		}
+		entries = append(entries, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, 0, fmt.Errorf("iterate activity entries: %w", err)
+	}
+	return entries, totalMsgs, totalStickers, nil
+}
+
+func (s *SQLStore) AddReminder(ctx context.Context, r command.Reminder) error {
+	if strings.TrimSpace(r.ID) == "" || strings.TrimSpace(r.ChatJID) == "" || strings.TrimSpace(r.Text) == "" {
+		return errors.New("reminder id, chat, and text are required")
+	}
+	if r.CreatedAt == 0 {
+		r.CreatedAt = time.Now().Unix()
+	}
+	if _, err := s.db.ExecContext(ctx, s.rebind(`
+		INSERT INTO sonicos_reminders (id, chat_jid, creator_jid, text, fire_at, interval_sec, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`), r.ID, r.ChatJID, r.CreatorJID, r.Text, r.FireAt, r.IntervalSec, r.CreatedAt); err != nil {
+		return fmt.Errorf("add reminder: %w", err)
+	}
+	return nil
+}
+
+func (s *SQLStore) ListReminders(ctx context.Context, chatJID string) ([]command.Reminder, error) {
+	rows, err := s.db.QueryContext(ctx, s.rebind(`
+		SELECT id, chat_jid, creator_jid, text, fire_at, interval_sec, created_at
+		FROM sonicos_reminders
+		WHERE chat_jid = ?
+		ORDER BY fire_at ASC
+	`), chatJID)
+	if err != nil {
+		return nil, fmt.Errorf("list reminders: %w", err)
+	}
+	defer rows.Close()
+
+	var out []command.Reminder
+	for rows.Next() {
+		var r command.Reminder
+		if err := rows.Scan(&r.ID, &r.ChatJID, &r.CreatorJID, &r.Text, &r.FireAt, &r.IntervalSec, &r.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan reminder: %w", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate reminders: %w", err)
+	}
+	return out, nil
+}
+
+func (s *SQLStore) DeleteReminder(ctx context.Context, chatJID, idPrefix string) (bool, error) {
+	prefix := strings.ToLower(strings.TrimSpace(idPrefix))
+	if prefix == "" {
+		return false, nil
+	}
+	res, err := s.db.ExecContext(ctx, s.rebind(`
+		DELETE FROM sonicos_reminders WHERE chat_jid = ? AND LOWER(id) = ?
+	`), chatJID, prefix)
+	if err != nil {
+		return false, fmt.Errorf("delete reminder: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return true, nil
+	}
+	list, err := s.ListReminders(ctx, chatJID)
+	if err != nil {
+		return false, err
+	}
+	var matchedID string
+	for _, r := range list {
+		if strings.HasPrefix(strings.ToLower(r.ID), prefix) {
+			if matchedID != "" {
+				return false, fmt.Errorf("multiple reminders match prefix %q", idPrefix)
+			}
+			matchedID = r.ID
+		}
+	}
+	if matchedID == "" {
+		return false, nil
+	}
+	res2, err := s.db.ExecContext(ctx, s.rebind(`
+		DELETE FROM sonicos_reminders WHERE chat_jid = ? AND id = ?
+	`), chatJID, matchedID)
+	if err != nil {
+		return false, fmt.Errorf("delete reminder by prefix: %w", err)
+	}
+	n, _ := res2.RowsAffected()
+	return n > 0, nil
+}
+
+func (s *SQLStore) PopDueReminders(ctx context.Context, nowUnix int64, limit int) ([]command.Reminder, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx, s.rebind(`
+		SELECT id, chat_jid, creator_jid, text, fire_at, interval_sec, created_at
+		FROM sonicos_reminders
+		WHERE fire_at <= ?
+		ORDER BY fire_at ASC
+		LIMIT ?
+	`), nowUnix, limit)
+	if err != nil {
+		return nil, fmt.Errorf("query due reminders: %w", err)
+	}
+	var candidates []command.Reminder
+	for rows.Next() {
+		var r command.Reminder
+		if err := rows.Scan(&r.ID, &r.ChatJID, &r.CreatorJID, &r.Text, &r.FireAt, &r.IntervalSec, &r.CreatedAt); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan due reminder: %w", err)
+		}
+		candidates = append(candidates, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("iterate due reminders: %w", err)
+	}
+	rows.Close()
+
+	var popped []command.Reminder
+	for _, r := range candidates {
+		if r.IntervalSec <= 0 {
+			res, err := s.db.ExecContext(ctx, s.rebind(`
+				DELETE FROM sonicos_reminders WHERE id = ? AND fire_at = ?
+			`), r.ID, r.FireAt)
+			if err != nil {
+				continue
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				popped = append(popped, r)
+			}
+			continue
+		}
+
+		nextFire := r.FireAt + r.IntervalSec
+		for nextFire <= nowUnix {
+			nextFire += r.IntervalSec
+		}
+		res, err := s.db.ExecContext(ctx, s.rebind(`
+			UPDATE sonicos_reminders SET fire_at = ? WHERE id = ? AND fire_at = ?
+		`), nextFire, r.ID, r.FireAt)
+		if err != nil {
+			continue
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			popped = append(popped, r)
+		}
+	}
+	return popped, nil
 }

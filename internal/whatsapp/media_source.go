@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"strings"
 
 	"github.com/SafwanGanz/Sonicos/internal/commands"
@@ -12,7 +13,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const maxIncomingMediaBytes = 20 << 20
+const maxIncomingMediaBytes = 50 << 20
 
 type mediaSource struct {
 	client   *whatsmeow.Client
@@ -156,7 +157,7 @@ func findMedia(message *waE2E.Message) (whatsmeow.DownloadableMessage, command.M
 		return media, command.MediaSticker, mime
 	}
 	if media := message.GetDocumentMessage(); media != nil {
-		mimeType := strings.ToLower(media.GetMimetype())
+		mimeType := strings.ToLower(strings.TrimSpace(media.GetMimetype()))
 		kind := command.MediaKind("")
 		switch {
 		case strings.HasPrefix(mimeType, "image/"):
@@ -165,6 +166,43 @@ func findMedia(message *waE2E.Message) (whatsmeow.DownloadableMessage, command.M
 			kind = command.MediaVideo
 		case strings.HasPrefix(mimeType, "audio/"), strings.HasPrefix(mimeType, "application/ogg"), strings.HasPrefix(mimeType, "application/x-ogg"):
 			kind = command.MediaAudio
+		}
+		if kind == "" {
+			ext := strings.ToLower(filepath.Ext(strings.TrimSpace(media.GetFileName())))
+			var inferredMIME string
+			switch ext {
+			case ".mp4", ".m4v":
+				kind, inferredMIME = command.MediaVideo, "video/mp4"
+			case ".mov":
+				kind, inferredMIME = command.MediaVideo, "video/quicktime"
+			case ".mkv":
+				kind, inferredMIME = command.MediaVideo, "video/x-matroska"
+			case ".webm":
+				kind, inferredMIME = command.MediaVideo, "video/webm"
+			case ".3gp", ".avi":
+				kind, inferredMIME = command.MediaVideo, "video/"+ext[1:]
+			case ".mp3":
+				kind, inferredMIME = command.MediaAudio, "audio/mpeg"
+			case ".m4a", ".aac":
+				kind, inferredMIME = command.MediaAudio, "audio/mp4"
+			case ".ogg", ".opus":
+				kind, inferredMIME = command.MediaAudio, "audio/ogg"
+			case ".wav":
+				kind, inferredMIME = command.MediaAudio, "audio/wav"
+			case ".flac":
+				kind, inferredMIME = command.MediaAudio, "audio/flac"
+			case ".jpg", ".jpeg":
+				kind, inferredMIME = command.MediaImage, "image/jpeg"
+			case ".png":
+				kind, inferredMIME = command.MediaImage, "image/png"
+			case ".webp":
+				kind, inferredMIME = command.MediaImage, "image/webp"
+			case ".gif":
+				kind, inferredMIME = command.MediaImage, "image/gif"
+			}
+			if kind != "" && (mimeType == "" || mimeType == "application/octet-stream") {
+				mimeType = inferredMIME
+			}
 		}
 		if kind != "" {
 			return media, kind, mimeType

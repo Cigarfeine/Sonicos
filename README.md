@@ -10,7 +10,9 @@ This is the complete practical guide: requirements, configuration, local setup, 
 
 - **Go 1.26+** for local builds.
 - **Docker** (optional) for container builds.
-- **ffmpeg** and **ffprobe** on `PATH` (or set `FFMPEG_PATH`) for sticker/audio conversion.
+- **ffmpeg** and **ffprobe** on `PATH` (or set `FFMPEG_PATH`) for sticker/audio/video conversion.
+- **yt-dlp** (`yt-dlp[default,curl-cffi]`) and **Node.js** (or Deno) on `PATH` for `!dl`, `!mp4`, and `!mp3` across 1,000+ video & music sites.
+- **gallery-dl** on `PATH` (`uv tool install gallery-dl` or `pip install gallery-dl`) for `!dl`, `!ig`, and `!story` (image posts, carousels, and Instagram stories).
 - A **WhatsApp account** — you link it after the bot starts (QR or phone-number pairing).
 - A **PostgreSQL database** (Supabase) for cloud hosting, or nothing extra for local SQLite.
 
@@ -29,7 +31,7 @@ Configuration is entirely environment-based. `.env.example` contains the full an
 | `PORT` | `8080` | HTTP port. Provided automatically by Railway/Heroku — do not set it there. |
 | `WORKERS` | `8` | Concurrent message workers (1–256). |
 | `QUEUE_SIZE` | `512` | In-memory queue buffer (must be ≥ `WORKERS`). |
-| `COMMAND_TIMEOUT` | `60s` | Per-command timeout (e.g. `60s`, `90s`). |
+| `COMMAND_TIMEOUT` | `300s` | Per-command timeout (e.g. `120s`, `300s`). |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`. |
 | `FFMPEG_PATH` | `ffmpeg` | Path to the ffmpeg binary. |
 | `BOT_OWNER` | _(empty)_ | Owner phone number. |
@@ -37,6 +39,10 @@ Configuration is entirely environment-based. `.env.example` contains the full an
 | `AUTO_APPROVE_REQUESTS` | `false` | Auto-approve group join requests (`true`/`1`/`yes`). |
 | `BLOCKED_NUMBERS` | _(empty)_ | Comma-separated numbers to auto-reject. |
 | `CORS_ALLOWED_ORIGINS` | _(empty)_ | Extra allowed CORS origins (same-origin always allowed). |
+| `COOKIES_FILE` | _(empty)_ | Local path to a Netscape `cookies.txt` for Instagram stories/login-gated posts. |
+| `COOKIES_B64` | _(empty)_ | Base64-encoded `cookies.txt` (ideal for Railway/Heroku env vars). |
+| `MEDIA_PROXY` | _(empty)_ | Optional HTTP/SOCKS5 proxy URL used only for media downloads (`yt-dlp`/`gallery-dl`). |
+| `TIKTOK_PROXY` | _(empty)_ | Optional proxy override for TikTok URLs when blocked locally by your ISP. |
 
 > **Never commit `.env`.** It is gitignored because it holds your database URL and dashboard password. On Railway/Heroku, set these as environment variables in the host dashboard.
 
@@ -52,6 +58,12 @@ go run ./cmd/sonicos
 ```
 
 On first start, scan the QR code from **WhatsApp → Linked devices**. The session is stored in `data/sonicos.db` — keep it private, it contains linked-device credentials.
+
+### Media Downloader Setup (Local)
+
+- `!dl <url>` supports videos, music, image posts, carousels, and stories (with a one-shot WhatsApp Poll picker for multi-quality videos or multi-slide posts). `!mp4 <url>`, `!mp3 <url>`, `!ig <url>`, and `!story <username_or_url>` work as direct shortcuts.
+- **Instagram Stories & login-walled posts:** Export cookies from a secondary Instagram browser session to `cookies.txt` and set `COOKIES_FILE=./cookies.txt` in `.env` (or `COOKIES_B64` on Railway/Heroku).
+- **ISP-blocked sites (e.g. TikTok):** Either run a system VPN or set `TIKTOK_PROXY=socks5h://127.0.0.1:1080` (or `MEDIA_PROXY=...`) in `.env` to route only media downloads through a local proxy without affecting WhatsApp. (`socks5://` is automatically upgraded to `socks5h://` so DNS resolves remotely through the proxy.)
 
 Build a binary:
 

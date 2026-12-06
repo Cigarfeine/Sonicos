@@ -1,0 +1,526 @@
+package plugins
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	command "github.com/SafwanGanz/Sonicos/internal/commands"
+	"github.com/SafwanGanz/Sonicos/internal/functions/media"
+)
+
+func withMockLookup(t *testing.T, fn func(context.Context, string) ([]netip.Addr, error)) {
+	t.Helper()
+	orig := lookupIPAddrs
+	lookupIPAddrs = fn
+	t.Cleanup(func() { lookupIPAddrs = orig })
+}
+
+func TestValidateMediaURL(t *testing.T) {
+	withMockLookup(t, func(_ context.Context, host string) ([]netip.Addr, error) {
+		if host == "rebind.example.com" {
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		}
+		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+	})
+
+	ctx := context.Background()
+	valid := []string{
+		"https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+		"https://soundcloud.com/artist/track",
+		"http://example.com/video.mp4",
+	}
+	for _, u := range valid {
+		got, err := validateMediaURL(ctx, u)
+		if err != nil {
+			t.Fatalf("expected valid URL %q, got error: %v", u, err)
+		}
+		if got == "" {
+			t.Fatalf("expected non-empty normalized URL for %q", u)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"--exec=whoami",
+		"-o/tmp/x",
+		"file:///etc/passwd",
+		"ftp://example.com/a.mp4",
+		"http://localhost/test",
+		"http://127.0.0.1/test",
+		"http://169.254.169.254/latest/meta-data",
+		"http://10.0.0.1/internal",
+		"http://192.168.1.50/nas",
+		"http://[::1]/local",
+		"https://rebind.example.com/video",
+		"https://mybox.internal/video",
+	}
+	for _, u := range invalid {
+		if got, err := validateMediaURL(ctx, u); err == nil {
+			t.Fatalf("expected invalid URL %q to fail, got %q", u, got)
+		}
+	}
+}
+
+func TestValidateMediaURLWithProxySkipsLocalDNSButBlocksLocalTargets(t *testing.T) {
+	withMockLookup(t, func(_ context.Context, host string) ([]netip.Addr, error) {
+		return nil, context.DeadlineExceeded
+	})
+	t.Setenv("TIKTOK_PROXY", "socks5://127.0.0.1:1080")
+	t.Setenv("MEDIA_PROXY", "")
+
+	ctx := context.Background()
+	got, err := validateMediaURL(ctx, "https://www.tiktok.com/@user/video/123")
+	if err != nil {
+		t.Fatalf("expected proxied TikTok URL to skip failing local DNS, got %v", err)
+	}
+	if got == "" {
+		t.Fatal("expected normalized URL")
+	}
+
+	for _, blocked := range []string{"http://localhost/video", "http://127.0.0.1/video"} {
+		if _, err := validateMediaURL(ctx, blocked); err == nil {
+			t.Fatalf("expected %q to still be blocked even with proxy set", blocked)
+		}
+	}
+}
+
+func TestParseDownloadArgs(t *testing.T) {
+	cases := []struct {
+		args       []string
+		wantURL    string
+		wantPreset string
+	}{
+		{[]string{"https://youtu.be/abc"}, "https://youtu.be/abc", ""},
+		{[]string{"audio", "https://youtu.be/abc"}, "https://youtu.be/abc", "audio"},
+		{[]string{"https://youtu.be/abc", "720p"}, "https://youtu.be/abc", "720p"},
+		{[]string{"480p", "https://vimeo.com/123"}, "https://vimeo.com/123", "480p"},
+	}
+
+	for _, tc := range cases {
+		gotURL, gotPreset := parseDownloadArgs(tc.args)
+		if gotURL != tc.wantURL || gotPreset != tc.wantPreset {
+			t.Fatalf("parseDownloadArgs(%v) = (%q, %q), want (%q, %q)", tc.args, gotURL, gotPreset, tc.wantURL, tc.wantPreset)
+		}
+	}
+}
+
+func TestBuildQualityOptionsMultiResolution(t *testing.T) {
+	meta := &ytdlpMeta{
+		Title:    "Sample Video",
+		Duration: 120,
+		Formats: []ytdlpFormat{
+			{FormatID: "140", Ext: "m4a", VCodec: "none", ACodec: "mp4a.40.2", Filesize: 2 << 20},
+			{FormatID: "134", Ext: "mp4", VCodec: "avc1", ACodec: "none", Height: 360, Filesize: 4 << 20},
+			{FormatID: "135", Ext: "mp4", VCodec: "avc1", ACodec: "none", Height: 480, Filesize: 8 << 20},
+			{FormatID: "136", Ext: "mp4", VCodec: "avc1", ACodec: "none", Height: 720, Filesize: 14 << 20},
+			{FormatID: "137", Ext: "mp4", VCodec: "avc1", ACodec: "none", Height: 1080, Filesize: 35 << 20},
+		},
+	}
+
+	opts := buildQualityOptions(meta, maxFileSize)
+	if len(opts) != 6 {
+		t.Fatalf("expected 6 options (1080p, 720p, 480p, 360p + 2 audio) under 2GB limit, got %d: %+v", len(opts), opts)
+	}
+	for _, opt := range opts {
+		if opt.Kind == "video" && opt.EstBytes > maxFileSize {
+			t.Fatalf("did not expect oversized video tier %+v", opt)
+		}
+		if opt.Label == "" || opt.LabelHash == ([32]byte{}) {
+			t.Fatalf("expected non-empty label and hash: %+v", opt)
+		}
+	}
+
+	filtered := buildQualityOptions(meta, 25<<20)
+	if len(filtered) != 5 {
+		t.Fatalf("expected 5 options (720p, 480p, 360p + 2 audio) under custom 25MB limit, got %d: %+v", len(filtered), filtered)
+	}
+}
+
+func TestBuildQualityOptionsAudioOnlyAndMissingHeight(t *testing.T) {
+	audioMeta := &ytdlpMeta{
+		Title:    "SoundCloud Track",
+		Duration: 180,
+		Formats: []ytdlpFormat{
+			{FormatID: "http_mp3_128", Ext: "mp3", VCodec: "none", ACodec: "mp3", ABR: 128},
+		},
+	}
+	audioOpts := buildQualityOptions(audioMeta, maxFileSize)
+	if len(audioOpts) != 2 {
+		t.Fatalf("expected 2 audio options for audio-only track, got %d", len(audioOpts))
+	}
+	for _, opt := range audioOpts {
+		if opt.Kind != "audio" {
+			t.Fatalf("expected only audio options, got %+v", opt)
+		}
+	}
+
+	noHeightMeta := &ytdlpMeta{
+		Title:    "Generic Video",
+		Duration: 30,
+		Formats: []ytdlpFormat{
+			{FormatID: "0", Ext: "mp4", VCodec: "h264", ACodec: "aac", Filesize: 3 << 20},
+		},
+	}
+	noHeightOpts := buildQualityOptions(noHeightMeta, maxFileSize)
+	if len(noHeightOpts) != 3 {
+		t.Fatalf("expected 3 options (Video Best + 2 audio), got %d", len(noHeightOpts))
+	}
+	if noHeightOpts[0].Kind != "video" {
+		t.Fatalf("expected first option to be video, got %+v", noHeightOpts[0])
+	}
+}
+
+func TestPollSessionStoreMatchingPermissionsAndExpiry(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	store := &pollSessionStore{
+		sessions: make(map[string]*dlPollSession),
+		now:      func() time.Time { return now },
+	}
+
+	opts := buildQualityOptions(&ytdlpMeta{
+		Title:    "Clip",
+		Duration: 10,
+		Formats: []ytdlpFormat{
+			{FormatID: "mp4", VCodec: "h264", ACodec: "aac", Height: 720, Filesize: 2 << 20},
+		},
+	}, maxFileSize)
+
+	store.Put("poll-1", &dlPollSession{
+		Chat:      "group@g.us",
+		Requester: "11111@s.whatsapp.net",
+		URL:       "https://example.com/v",
+		Title:     "Clip",
+		Options:   opts,
+	})
+
+	// Non-requester in a group is denied.
+	if _, _, ok := store.TryClaim("poll-1", command.Message{
+		Chat:   "group@g.us",
+		Sender: "22222@s.whatsapp.net",
+		Group:  true,
+		PollVote: &command.PollVote{
+			PollMessageID:  "poll-1",
+			SelectedHashes: [][]byte{opts[0].LabelHash[:]},
+		},
+	}); ok {
+		t.Fatal("expected non-requester in group to be denied")
+	}
+
+	// Unknown poll ID is ignored.
+	if _, _, ok := store.TryClaim("poll-unknown", command.Message{
+		Chat:   "group@g.us",
+		Sender: "11111@s.whatsapp.net",
+		Group:  true,
+		PollVote: &command.PollVote{
+			PollMessageID:  "poll-unknown",
+			SelectedHashes: [][]byte{opts[0].LabelHash[:]},
+		},
+	}); ok {
+		t.Fatal("expected unknown poll ID to be ignored")
+	}
+
+	// Original requester claims option successfully (one-shot consumes session).
+	voteMsg := command.Message{
+		Chat:   "group@g.us",
+		Sender: "11111:3@s.whatsapp.net",
+		Group:  true,
+		PollVote: &command.PollVote{
+			PollMessageID:  "poll-1",
+			SelectedHashes: [][]byte{opts[0].LabelHash[:]},
+		},
+	}
+	_, claimedOpt, ok := store.TryClaim("poll-1", voteMsg)
+	if !ok || claimedOpt.Label != opts[0].Label {
+		t.Fatalf("expected requester claim to succeed, got ok=%v opt=%+v", ok, claimedOpt)
+	}
+
+	// Second vote on the same option OR another option on the same poll is rejected.
+	if _, _, ok := store.TryClaim("poll-1", voteMsg); ok {
+		t.Fatal("expected duplicate claim on consumed poll to be rejected")
+	}
+	if _, _, ok := store.TryClaim("poll-1", command.Message{
+		Chat:   "group@g.us",
+		Sender: "11111:3@s.whatsapp.net",
+		Group:  true,
+		PollVote: &command.PollVote{
+			PollMessageID:  "poll-1",
+			SelectedHashes: [][]byte{opts[1].LabelHash[:]},
+		},
+	}); ok {
+		t.Fatal("expected second vote on another option of consumed poll to be rejected")
+	}
+
+	// Expiry removes old sessions.
+	store.Put("poll-2", &dlPollSession{
+		Chat:      "group@g.us",
+		Requester: "11111@s.whatsapp.net",
+		URL:       "https://example.com/v",
+		Title:     "Clip",
+		Options:   opts,
+	})
+	now = now.Add(dlPollSessionTTL + time.Second)
+	if _, ok := store.Get("poll-2"); ok {
+		t.Fatal("expected expired session to be pruned")
+	}
+}
+
+func TestHandleDownloadPollVoteIgnoresUnknownPoll(t *testing.T) {
+	replied := false
+	err := handleDownloadPollVote(context.Background(), command.Message{
+		Chat:   "123@s.whatsapp.net",
+		Sender: "123@s.whatsapp.net",
+		PollVote: &command.PollVote{
+			PollMessageID:  "non-existent-poll",
+			SelectedHashes: [][]byte{make([]byte, 32)},
+		},
+	}, func(context.Context, command.Reply) error {
+		replied = true
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("expected nil error on unknown poll vote, got %v", err)
+	}
+	if replied {
+		t.Fatal("did not expect any reply for unknown poll vote")
+	}
+}
+
+func TestLocalYTDLPProbeAndDownloadVideoAndAudio(t *testing.T) {
+	if _, err := exec.LookPath(ytdlpBin); err != nil {
+		t.Skip("yt-dlp not installed")
+	}
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+
+	tmpDir := t.TempDir()
+	sampleMP4 := filepath.Join(tmpDir, "sample.mp4")
+	genCmd := exec.Command("ffmpeg",
+		"-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc=size=320x240:rate=15:duration=1",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+		"-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+		sampleMP4,
+	)
+	if out, err := genCmd.CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg generate sample failed: %v\n%s", err, string(out))
+	}
+	mp4Bytes, err := os.ReadFile(sampleMP4)
+	if err != nil {
+		t.Fatalf("read sample mp4: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/clip.mp4":
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = w.Write(mp4Bytes)
+		default:
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!doctype html><html><head><title>Local Smoke Test</title></head><body><video src="/clip.mp4"></video></body></html>`))
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	t.Setenv("NO_PROXY", "127.0.0.1,localhost")
+	t.Setenv("no_proxy", "127.0.0.1,localhost")
+
+	pageURL := srv.URL + "/watch"
+	meta, err := probeMedia(ctx, pageURL)
+	if err != nil {
+		t.Fatalf("probeMedia failed: %v", err)
+	}
+	if !strings.Contains(meta.Title, "Local Smoke Test") {
+		t.Fatalf("expected title containing 'Local Smoke Test', got %q", meta.Title)
+	}
+
+	opts := buildQualityOptions(meta, maxFileSize)
+	if len(opts) < 2 {
+		t.Fatalf("expected at least video + audio options, got %+v", opts)
+	}
+
+	var videoOpt, audioOpt *dlOption
+	for i := range opts {
+		if opts[i].Kind == "video" && videoOpt == nil {
+			videoOpt = &opts[i]
+		}
+		if opts[i].Kind == "audio" && audioOpt == nil {
+			audioOpt = &opts[i]
+		}
+	}
+	if videoOpt == nil || audioOpt == nil {
+		t.Fatalf("expected both video and audio options, got %+v", opts)
+	}
+
+	videoFile, err := downloadOption(ctx, pageURL, *videoOpt)
+	if err != nil {
+		t.Fatalf("downloadOption video failed: %v", err)
+	}
+	defer videoFile.Close()
+	if !videoFile.Info.HasVideo || videoFile.MimeType != "video/mp4" || videoFile.Path == "" || videoFile.Size <= 0 || len(videoFile.Data) == 0 {
+		t.Fatalf("unexpected video output: mime=%q hasVideo=%v path=%q size=%d len=%d", videoFile.MimeType, videoFile.Info.HasVideo, videoFile.Path, videoFile.Size, len(videoFile.Data))
+	}
+
+	audioFile, err := downloadOption(ctx, pageURL, *audioOpt)
+	if err != nil {
+		t.Fatalf("downloadOption audio failed: %v", err)
+	}
+	defer audioFile.Close()
+	if audioFile.Info.HasVideo || !audioFile.Info.HasAudio || audioFile.MimeType != "audio/mpeg" || audioFile.Path == "" || audioFile.Size <= 0 || len(audioFile.Data) == 0 {
+		t.Fatalf("unexpected audio output: mime=%q hasVideo=%v hasAudio=%v path=%q size=%d len=%d", audioFile.MimeType, audioFile.Info.HasVideo, audioFile.Info.HasAudio, audioFile.Path, audioFile.Size, len(audioFile.Data))
+	}
+}
+
+func TestSendMediaReplyUsesVideoUnder64MBAndDocumentOver64MB(t *testing.T) {
+	var sent []command.Reply
+	capture := func(_ context.Context, r command.Reply) error {
+		sent = append(sent, r)
+		return nil
+	}
+
+	// 30.8 MB -> playable VideoReply streamed from Path
+	smallMF := &mediaFile{
+		Path:     "/tmp/31mb.mp4",
+		Size:     30800000,
+		MimeType: "video/mp4",
+		Info:     media.Info{HasVideo: true, Duration: 42, Width: 1080, Height: 1920},
+	}
+	if err := sendMediaReply(context.Background(), smallMF, "video", "Video by glimerings", "cap", capture); err != nil {
+		t.Fatalf("sendMediaReply small: %v", err)
+	}
+	if len(sent) != 1 || sent[0].Video == nil || sent[0].Video.FilePath != "/tmp/31mb.mp4" || sent[0].Document != nil {
+		t.Fatalf("expected VideoReply with FilePath for 30.8MB file, got %+v", sent)
+	}
+
+	// 120 MB -> DocumentReply streamed from Path with .mp4 filename
+	largeMF := &mediaFile{
+		Path:     "/tmp/120mb.mp4",
+		Size:     120 << 20,
+		MimeType: "video/mp4",
+		Info:     media.Info{HasVideo: true, Duration: 180, Width: 1920, Height: 1080},
+	}
+	if err := sendMediaReply(context.Background(), largeMF, "video", "Big Concert: Full", "cap", capture); err != nil {
+		t.Fatalf("sendMediaReply large: %v", err)
+	}
+	if len(sent) != 2 || sent[1].Document == nil || sent[1].Document.FilePath != "/tmp/120mb.mp4" || sent[1].Document.FileName != "Big Concert- Full.mp4" {
+		t.Fatalf("expected DocumentReply for 120MB file, got %+v", sent[1])
+	}
+}
+
+func TestHandleDownloadPollVoteRevokesMenuAndSendsStatus(t *testing.T) {
+	if _, err := exec.LookPath(ytdlpBin); err != nil {
+		t.Skip("yt-dlp not installed")
+	}
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+
+	tmpDir := t.TempDir()
+	sampleMP4 := filepath.Join(tmpDir, "sample.mp4")
+	genCmd := exec.Command("ffmpeg",
+		"-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc=size=320x240:rate=15:duration=1",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+		"-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+		sampleMP4,
+	)
+	if out, err := genCmd.CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg generate sample failed: %v\n%s", err, string(out))
+	}
+	mp4Bytes, err := os.ReadFile(sampleMP4)
+	if err != nil {
+		t.Fatalf("read sample mp4: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/clip.mp4":
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = w.Write(mp4Bytes)
+		default:
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!doctype html><html><head><title>Poll Flow Clip</title></head><body><video src="/clip.mp4"></video></body></html>`))
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("NO_PROXY", "127.0.0.1,localhost")
+	t.Setenv("no_proxy", "127.0.0.1,localhost")
+
+	opts := buildQualityOptions(&ytdlpMeta{
+		Title:    "Poll Flow Clip",
+		Duration: 1,
+		Formats: []ytdlpFormat{
+			{FormatID: "0", Ext: "mp4", VideoExt: "mp4"},
+		},
+	}, maxFileSize)
+
+	pollID := "poll-flow-1"
+	dlPollStore.Put(pollID, &dlPollSession{
+		Chat:      "123@s.whatsapp.net",
+		Requester: "123@s.whatsapp.net",
+		URL:       srv.URL + "/watch",
+		Title:     "Poll Flow Clip",
+		Options:   opts,
+	})
+
+	voteMsg := command.Message{
+		Chat:   "123@s.whatsapp.net",
+		Sender: "123@s.whatsapp.net",
+		PollVote: &command.PollVote{
+			PollMessageID:  pollID,
+			SelectedHashes: [][]byte{opts[0].LabelHash[:]},
+		},
+	}
+
+	var mu sync.Mutex
+	var replies []command.Reply
+	err = handleDownloadPollVote(context.Background(), voteMsg, func(_ context.Context, r command.Reply) error {
+		mu.Lock()
+		replies = append(replies, r)
+		mu.Unlock()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("handleDownloadPollVote failed: %v", err)
+	}
+	if len(replies) != 3 {
+		t.Fatalf("expected 3 replies (revoke, status, video), got %d: %+v", len(replies), replies)
+	}
+	if replies[0].RevokeMessageID != pollID {
+		t.Fatalf("expected first reply to revoke %q, got %q", pollID, replies[0].RevokeMessageID)
+	}
+	if !strings.Contains(replies[1].Text, "Downloading") ||
+		!strings.Contains(replies[1].Text, "Poll Flow Clip") ||
+		!strings.Contains(replies[1].Text, opts[0].Label) {
+		t.Fatalf("unexpected downloading status reply: %q", replies[1].Text)
+	}
+	if replies[2].Video == nil || len(replies[2].Video.Data) == 0 {
+		t.Fatalf("expected third reply to contain downloaded video, got %+v", replies[2])
+	}
+
+	// Second vote on the same poll must produce zero replies (anti-spam).
+	var secondReplies []command.Reply
+	err = handleDownloadPollVote(context.Background(), voteMsg, func(_ context.Context, r command.Reply) error {
+		secondReplies = append(secondReplies, r)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("second handleDownloadPollVote failed: %v", err)
+	}
+	if len(secondReplies) != 0 {
+		t.Fatalf("expected zero replies on second vote of consumed poll, got %d", len(secondReplies))
+	}
+}

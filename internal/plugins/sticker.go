@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -33,21 +34,44 @@ func init() {
 	})
 }
 
+func downloadMediaWithRetry(ctx context.Context, src command.MediaSource) (command.Attachment, error) {
+	var media command.Attachment
+	err := withRetry(ctx, stickerAttempts, func(ctx context.Context) error {
+		att, err := src.Download(ctx)
+		if err != nil {
+			return err
+		}
+		media = att
+		return nil
+	}, isNonRetryableMediaError)
+	return media, err
+}
+
+func isNonRetryableMediaError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "MiB limit") || errors.Is(err, sticker.ErrInputTooLarge)
+}
+
 func makeSticker(ctx context.Context, message command.Message, _ []string, reply command.ReplyFunc) error {
 	if message.MediaSource == nil {
 		return reply(ctx, command.Reply{Text: fmt.Sprintf("Attach or reply to an image or video, then send %ssticker.", botPrefix())})
 	}
-	var converted command.Sticker
-	err := withRetry(ctx, stickerAttempts, func(ctx context.Context) error {
-		media, err := message.MediaSource.Download(ctx)
-		if err != nil {
-			return fmt.Errorf("download media: %w", err)
+	media, err := downloadMediaWithRetry(ctx, message.MediaSource)
+	if err != nil {
+		slog.Error("download sticker media", "error", err)
+		if isNonRetryableMediaError(err) {
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("That media is too large (max %d MiB). Try a shorter or smaller clip.", sticker.MaxInputBytes>>20)})
 		}
-		converted, err = stickerConverter.ToWebP(ctx, media)
-		return err
-	})
+		return reply(ctx, command.Reply{Text: "Couldn't download that media. Try again."})
+	}
+	converted, err := stickerConverter.ToWebP(ctx, media)
 	if err != nil {
 		slog.Error("create WebP sticker", "error", err)
+		if errors.Is(err, sticker.ErrInputTooLarge) {
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("That media is too large (max %d MiB). Try a shorter or smaller clip.", sticker.MaxInputBytes>>20)})
+		}
 		return reply(ctx, command.Reply{Text: "Couldn't convert that media. Try a shorter video or another image."})
 	}
 	return reply(ctx, command.Reply{Sticker: &converted})
@@ -57,18 +81,25 @@ func makeAudioSticker(ctx context.Context, message command.Message, _ []string, 
 	if message.MediaSource == nil {
 		return reply(ctx, command.Reply{Text: fmt.Sprintf("Attach or reply to audio or a video with audio, then send %sstdio.", botPrefix())})
 	}
-	var converted command.Sticker
-	err := withRetry(ctx, stickerAttempts, func(ctx context.Context) error {
-		media, err := message.MediaSource.Download(ctx)
-		if err != nil {
-			return fmt.Errorf("download audio: %w", err)
+	media, err := downloadMediaWithRetry(ctx, message.MediaSource)
+	if err != nil {
+		slog.Error("download audio sticker media", "error", err)
+		if isNonRetryableMediaError(err) {
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("That media is too large (max %d MiB). Try a shorter or smaller clip.", sticker.MaxInputBytes>>20)})
 		}
-		converted, err = stickerConverter.ToSoundSticker(ctx, media)
-		return err
-	})
+		return reply(ctx, command.Reply{Text: "Couldn't download that media. Try again."})
+	}
+	converted, err := stickerConverter.ToSoundSticker(ctx, media)
 	if err != nil {
 		slog.Error("create sound sticker", "error", err)
-		return reply(ctx, command.Reply{Text: "Couldn't convert that media into a sound sticker. It must be audio or a video with an audio track."})
+		switch {
+		case errors.Is(err, sticker.ErrNoAudioStream):
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("That video has no audio track. Use %ssticker for a silent video sticker, or %sdub to add audio.", botPrefix(), botPrefix())})
+		case errors.Is(err, sticker.ErrInputTooLarge):
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("That media is too large (max %d MiB). Try a shorter or smaller clip.", sticker.MaxInputBytes>>20)})
+		default:
+			return reply(ctx, command.Reply{Text: "Couldn't convert that media into a sound sticker. Try a shorter clip or a different video/audio file."})
+		}
 	}
 	var peak byte
 	for _, v := range converted.Waveform {
@@ -88,9 +119,9 @@ func makeAudioSticker(ctx context.Context, message command.Message, _ []string, 
 }
 
 // withRetry runs fn up to attempts times with linear backoff, stopping early if
-// the context is cancelled. It exists to absorb transient download/decrypt and
-// cold-start ffmpeg failures that previously made the first sticker request fail.
-func withRetry(ctx context.Context, attempts int, fn func(context.Context) error) error {
+// the context is cancelled or shouldStop returns true. It exists to absorb transient
+// download/decrypt failures.
+func withRetry(ctx context.Context, attempts int, fn func(context.Context) error, shouldStop func(error) bool) error {
 	if attempts < 1 {
 		attempts = 1
 	}
@@ -99,7 +130,7 @@ func withRetry(ctx context.Context, attempts int, fn func(context.Context) error
 		if err = fn(ctx); err == nil {
 			return nil
 		}
-		if ctx.Err() != nil {
+		if (shouldStop != nil && shouldStop(err)) || ctx.Err() != nil {
 			return err
 		}
 		select {

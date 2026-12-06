@@ -26,7 +26,8 @@ func DecodeMessage(client *whatsmeow.Client, evt *events.Message) (command.Messa
 	stickerInfo := extractStickerInfo(evt.Message)
 	ctxInfo := messageContextInfo(evt.Message)
 	mediaSource := newMediaSource(client, evt.Message)
-	if text == "" && stickerInfo == nil && !evt.Info.IsGroup && mediaSource == nil {
+	hasPollUpdate := unwrapMessage(evt.Message, 0).GetPollUpdateMessage() != nil
+	if text == "" && stickerInfo == nil && !evt.Info.IsGroup && mediaSource == nil && !hasPollUpdate {
 		return command.Message{}, false
 	}
 	var mentioned []string
@@ -44,6 +45,7 @@ func DecodeMessage(client *whatsmeow.Client, evt *events.Message) (command.Messa
 		ID:                 string(evt.Info.ID),
 		Chat:               evt.Info.Chat.String(),
 		Sender:             evt.Info.Sender.ToNonAD().String(),
+		SenderName:         strings.TrimSpace(evt.Info.PushName),
 		FromMe:             evt.Info.IsFromMe,
 		Text:               text,
 		Group:              evt.Info.IsGroup,
@@ -52,6 +54,7 @@ func DecodeMessage(client *whatsmeow.Client, evt *events.Message) (command.Messa
 		QuotedSender:       quotedSender,
 		QuotedMessageID:    quotedID,
 		QuotedFromMe:       quotedFromMe,
+		QuotedText:         extractText(quotedMessage(evt.Message)),
 		Sticker:            stickerInfo,
 		QuotedSticker:      extractStickerInfo(quotedMessage(evt.Message)),
 		MediaSource:        mediaSource,
@@ -73,6 +76,14 @@ func stripJIDUser(jid string) string {
 
 func EncodeQuotedReply(evt *events.Message, text string, mentions ...string) *waE2E.Message {
 	ctxInfo := quotedContext(evt)
+	if ctxInfo == nil && len(mentions) == 0 {
+		return &waE2E.Message{
+			Conversation: proto.String(text),
+		}
+	}
+	if ctxInfo == nil {
+		ctxInfo = &waE2E.ContextInfo{}
+	}
 	if len(mentions) > 0 {
 		ctxInfo.MentionedJID = mentions
 	}

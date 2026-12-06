@@ -3,10 +3,13 @@ package media
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -107,6 +110,50 @@ func ValidateDecode(ctx context.Context, path string) error {
 	return nil
 }
 
+// hasFastStartMP4 reports whether path is an MP4/ISO-BMFF file whose "moov"
+// box appears before "mdat", allowing instant WhatsApp playback without remuxing.
+func hasFastStartMP4(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	var hdr [8]byte
+	var ext [8]byte
+	for i := 0; i < 64; i++ {
+		if _, err := io.ReadFull(f, hdr[:]); err != nil {
+			return false
+		}
+		boxSize := uint64(binary.BigEndian.Uint32(hdr[0:4]))
+		boxType := string(hdr[4:8])
+		if boxType == "moov" {
+			return true
+		}
+		if boxType == "mdat" {
+			return false
+		}
+		headerLen := uint64(8)
+		if boxSize == 1 {
+			if _, err := io.ReadFull(f, ext[:]); err != nil {
+				return false
+			}
+			boxSize = binary.BigEndian.Uint64(ext[:])
+			headerLen = 16
+		} else if boxSize == 0 {
+			return false
+		}
+		if boxSize < headerLen {
+			return false
+		}
+		payloadSkip := int64(boxSize - headerLen)
+		if _, err := f.Seek(payloadSkip, io.SeekCurrent); err != nil {
+			return false
+		}
+	}
+	return false
+}
+
 // EnsureWhatsAppVideo writes a WhatsApp-compatible MP4 to outPath. It stream-copies
 // (remux with faststart) when the source is already H.264/AAC/yuv420p, and transcodes
 // otherwise. The output is fully finalized before returning.
@@ -115,13 +162,31 @@ func EnsureWhatsAppVideo(ctx context.Context, inPath, outPath string) error {
 	if err != nil {
 		return err
 	}
+	finalPath, changed, err := EnsureWhatsAppVideoWithInfo(ctx, inPath, outPath, info)
+	if err != nil {
+		return err
+	}
+	if !changed && finalPath != outPath {
+		return copyFile(finalPath, outPath)
+	}
+	return nil
+}
+
+// EnsureWhatsAppVideoWithInfo returns a WhatsApp-compatible MP4 path using
+// already-probed metadata. If the input is already faststart H.264/AAC MP4, it
+// returns inPath with changed=false and avoids spawning ffmpeg or copying files.
+func EnsureWhatsAppVideoWithInfo(ctx context.Context, inPath, outPath string, info Info) (string, bool, error) {
 	if !info.HasVideo {
-		return fmt.Errorf("no video stream")
+		return "", false, fmt.Errorf("no video stream")
 	}
 
 	compatible := info.VideoCodec == "h264" &&
-		(info.AudioCodec == "aac" || info.AudioCodec == "mp3") &&
+		(info.AudioCodec == "aac" || info.AudioCodec == "mp3" || info.AudioCodec == "") &&
 		(info.PixFmt == "yuv420p" || info.PixFmt == "")
+
+	if compatible && strings.EqualFold(filepath.Ext(inPath), ".mp4") && hasFastStartMP4(inPath) {
+		return inPath, false, nil
+	}
 
 	args := []string{"-hide_banner", "-loglevel", "error", "-y", "-i", inPath}
 	if compatible {
@@ -129,7 +194,7 @@ func EnsureWhatsAppVideo(ctx context.Context, inPath, outPath string) error {
 	} else {
 		args = append(args,
 			"-c:v", "libx264", "-profile:v", "high", "-pix_fmt", "yuv420p",
-			"-preset", "veryfast", "-crf", "23",
+			"-preset", "ultrafast", "-crf", "26", "-threads", "0",
 			"-c:a", "aac", "-b:a", "128k",
 			"-movflags", "+faststart",
 		)
@@ -140,7 +205,24 @@ func EnsureWhatsAppVideo(ctx context.Context, inPath, outPath string) error {
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("ffmpeg: %w: %s", err, strings.TrimSpace(stderr.String()))
+		return "", false, fmt.Errorf("ffmpeg: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
-	return nil
+	return outPath, true, nil
+}
+
+func copyFile(srcPath, dstPath string) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dst, err := os.Create(dstPath)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		dst.Close()
+		return err
+	}
+	return dst.Close()
 }
