@@ -36,12 +36,15 @@ const (
 	joinDedupWindow       = 5 * time.Minute
 	avatarCacheTTL        = 15 * time.Minute
 	avatarCacheMaxEntries = 256
-	maxTaglineRunes       = 140
-	maxCaptionDescRunes   = 450
-	raidJoinLimit         = 5
-	raidWindowSeconds     = 10
-	raidAlertCooldownSec  = 60
+	maxTaglineRunes      = 140
+	raidJoinLimit        = 5
+	raidWindowSeconds    = 10
+	raidAlertCooldownSec = 60
 )
+
+// whatsappReadMore triggers WhatsApp's native "Read more" collapse fold at the
+// chosen line boundary so long group descriptions stay compact until expanded.
+var whatsappReadMore = strings.Repeat("\u200e", 4001)
 
 type SettingsStore interface {
 	GetWelcomeSettings(ctx context.Context, groupJID string) (moderation.WelcomeSettings, error)
@@ -444,7 +447,7 @@ func (s *Service) welcomeMember(
 	}
 
 	avatarImg := s.getMemberAvatar(ctx, groupJID, joinJID, groupInfo)
-	groupDesc := cleanGroupDescription(groupInfo, maxCaptionDescRunes)
+	groupDesc := cleanGroupDescription(groupInfo, 0)
 	caption := buildCaption(mentionUser, groupName, groupDesc, customText, memberCount)
 
 	release, err := shared.AcquireRenderSlot(ctx)
@@ -577,7 +580,8 @@ func buildCaption(mentionUser, groupName, groupDesc, customText string, memberCo
 			}
 		}
 		if len(quoted) > 0 {
-			b.WriteString("\n\n── _About this group_ ──\n")
+			b.WriteString("\n\n── *About this group* ──\n")
+			b.WriteString("_Click here →_ " + whatsappReadMore + "\n")
 			b.WriteString(strings.Join(quoted, "\n"))
 		}
 	}
@@ -597,9 +601,6 @@ func cleanGroupDescription(groupInfo *types.GroupInfo, maxRunes int) string {
 			continue
 		}
 		lines = append(lines, line)
-		if len(lines) >= 6 {
-			break
-		}
 	}
 	if len(lines) == 0 {
 		return ""
