@@ -22,13 +22,18 @@ FROM debian:bookworm-slim
 #  - ca-certificates: outbound TLS (Supabase, WhatsApp, media sites)
 #  - Node.js 22 + bgutil-ytdlp-pot-provider: YouTube PO-token (bot-check bypass)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates ffmpeg python3 python3-pip python3-setuptools \
+    ca-certificates ffmpeg python3 python3-venv python3-dev libffi-dev \
     build-essential curl gnupg git \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip3 install --no-cache-dir --break-system-packages edge-tts "yt-dlp[default,curl-cffi]" gallery-dl bgutil-ytdlp-pot-provider
+ENV VIRTUAL_ENV=/opt/venv
+RUN python3 -m venv "$VIRTUAL_ENV"
+ENV PATH="$VIRTUAL_ENV/bin:$PATH"
+
+RUN pip install --no-cache-dir --upgrade pip setuptools wheel \
+    && pip install --no-cache-dir --prefer-binary edge-tts "yt-dlp[default,curl-cffi]" gallery-dl bgutil-ytdlp-pot-provider
 
 # bgutil PO-token provider (script mode) so yt-dlp can bypass YouTube's
 # "Sign in to confirm you're not a bot" on datacenter IPs (Railway).
